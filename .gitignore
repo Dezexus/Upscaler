@@ -1,0 +1,20 @@
+# Сборка
+/app/
+/dist/
+bin/
+obj/
+.vs/
+*.user
+
+# Python
+/venv/
+__pycache__/
+.pytest_cache/
+
+# Модели: по 140-165 МБ, GitHub не принимает файлы больше 100 МБ
+/models/
+
+# Личное и временное
+/settings.json
+*.log
+*.tmp
