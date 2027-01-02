@@ -8,7 +8,7 @@
 
 ## Установка
 
-Скачайте [UpscalerSetup.exe](https://github.com/Dezexus/Upscaler/releases/latest/download/UpscalerSetup.exe) (469 МБ), запустите и выберите папку, лучше на SSD. Установщик скачает ещё около 3 ГБ, на диске нужно 8 ГБ. Права администратора не нужны.
+Скачайте [UpscalerSetup.exe](https://github.com/Dezexus/Upscaler/releases/latest/download/UpscalerSetup.exe) (567 МБ), запустите и выберите папку, лучше на SSD. Установщик скачает ещё около 3 ГБ, на диске нужно 8 ГБ. Права администратора не нужны.
 
 Чтобы обновить программу, запустите новый установщик и укажите ту же папку. Настройки и свои модели сохранятся.
 
