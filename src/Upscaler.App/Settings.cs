@@ -18,7 +18,7 @@ public class Settings
     public bool? KeepLocation { get; set; }     // из старых настроек: false - без места
     public string Naming { get; set; } = "size";    // имя результата: size, model, custom
     public string CustomSuffix { get; set; } = "_big";
-    public string Theme { get; set; } = "dark";     // dark, light, system
+    public string Theme { get; set; } = "system";   // system, light, dark
     public bool OpenWhenDone { get; set; }
     [JsonIgnore]
     public bool ShutDownWhenDone { get; set; }  // только на один раз, на диск не пишется

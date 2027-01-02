@@ -7,9 +7,10 @@
                 <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls"/>
             </ResourceDictionary.MergedDictionaries>
             <ResourceDictionary.ThemeDictionaries>
-                <!-- фон под картинкой; такой же цвет в Viewer.cs -->
+                <!-- фон под картинкой: сам просмотр прозрачный, поэтому цвет задаётся только здесь -->
                 <ResourceDictionary x:Key="Default"><SolidColorBrush x:Key="PictureBackground" Color="#FF161618"/></ResourceDictionary>
                 <ResourceDictionary x:Key="Light"><SolidColorBrush x:Key="PictureBackground" Color="#FFE6E6E9"/></ResourceDictionary>
+                <ResourceDictionary x:Key="HighContrast"><SolidColorBrush x:Key="PictureBackground" Color="{ThemeResource SystemColorWindowColor}"/></ResourceDictionary>
             </ResourceDictionary.ThemeDictionaries>
 
             <!-- Кнопка-сегмент: переключатель «одно из нескольких» -->
@@ -22,15 +23,19 @@
                 <Setter Property="Template">
                     <Setter.Value>
                         <ControlTemplate TargetType="RadioButton">
-                            <Border x:Name="Root" CornerRadius="5" Background="Transparent" Padding="{TemplateBinding Padding}">
+                            <!-- наведение и выбор лежат в разных слоях: у выбранного сегмента наведение тоже видно -->
+                            <Grid x:Name="Root" CornerRadius="3" Background="Transparent">
                                 <VisualStateManager.VisualStateGroups>
                                     <VisualStateGroup x:Name="CommonStates">
                                         <VisualState x:Name="Normal"/>
                                         <VisualState x:Name="PointerOver">
-                                            <VisualState.Setters><Setter Target="Text.Opacity" Value="0.8"/></VisualState.Setters>
+                                            <VisualState.Setters><Setter Target="Hover.Opacity" Value="1"/></VisualState.Setters>
                                         </VisualState>
                                         <VisualState x:Name="Pressed">
-                                            <VisualState.Setters><Setter Target="Text.Opacity" Value="0.6"/></VisualState.Setters>
+                                            <VisualState.Setters>
+                                                <Setter Target="Hover.Opacity" Value="1"/>
+                                                <Setter Target="Text.Opacity" Value="0.7"/>
+                                            </VisualState.Setters>
                                         </VisualState>
                                         <VisualState x:Name="Disabled">
                                             <VisualState.Setters><Setter Target="Root.Opacity" Value="0.45"/></VisualState.Setters>
@@ -39,7 +44,7 @@
                                     <VisualStateGroup x:Name="CheckStates">
                                         <VisualState x:Name="Checked">
                                             <VisualState.Setters>
-                                                <Setter Target="Root.Background" Value="{ThemeResource AccentFillColorDefaultBrush}"/>
+                                                <Setter Target="Fill.Opacity" Value="1"/>
                                                 <Setter Target="Text.Foreground" Value="{ThemeResource TextOnAccentFillColorPrimaryBrush}"/>
                                             </VisualState.Setters>
                                         </VisualState>
@@ -47,9 +52,11 @@
                                         <VisualState x:Name="Indeterminate"/>
                                     </VisualStateGroup>
                                 </VisualStateManager.VisualStateGroups>
-                                <ContentPresenter x:Name="Text" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                <Border x:Name="Fill" Opacity="0" CornerRadius="3" Background="{ThemeResource AccentFillColorDefaultBrush}"/>
+                                <Border x:Name="Hover" Opacity="0" CornerRadius="3" Background="{ThemeResource SubtleFillColorSecondaryBrush}"/>
+                                <ContentPresenter x:Name="Text" Margin="{TemplateBinding Padding}" HorizontalAlignment="Center" VerticalAlignment="Center"
                                                   Foreground="{ThemeResource TextFillColorPrimaryBrush}"/>
-                            </Border>
+                            </Grid>
                         </ControlTemplate>
                     </Setter.Value>
                 </Setter>
@@ -61,7 +68,7 @@
                 <Setter Property="HorizontalAlignment" Value="Stretch"/>
                 <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
                 <Setter Property="UseSystemFocusVisuals" Value="True"/>
-                <Setter Property="CornerRadius" Value="7"/>
+                <Setter Property="CornerRadius" Value="4"/>
                 <Setter Property="Template">
                     <Setter.Value>
                         <ControlTemplate TargetType="RadioButton">
@@ -84,14 +91,22 @@
                                             <VisualState.Setters>
                                                 <Setter Target="Outline.BorderBrush" Value="{ThemeResource AccentFillColorDefaultBrush}"/>
                                                 <Setter Target="Outline.BorderThickness" Value="2"/>
+                                                <Setter Target="Check.Opacity" Value="1"/>
                                             </VisualState.Setters>
                                         </VisualState>
                                         <VisualState x:Name="Unchecked"/>
                                         <VisualState x:Name="Indeterminate"/>
                                     </VisualStateGroup>
                                 </VisualStateManager.VisualStateGroups>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
                                 <ContentPresenter Margin="{TemplateBinding Padding}" HorizontalContentAlignment="Stretch"/>
-                                <Border x:Name="Outline" CornerRadius="{TemplateBinding CornerRadius}" BorderThickness="1"
+                                <!-- выбор виден не только по цвету рамки -->
+                                <FontIcon x:Name="Check" Grid.Column="1" Glyph="&#xE73E;" FontSize="14" Margin="0,0,12,0" Opacity="0" VerticalAlignment="Center"
+                                          Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
+                                <Border x:Name="Outline" Grid.ColumnSpan="2" CornerRadius="{TemplateBinding CornerRadius}" BorderThickness="1"
                                         BorderBrush="{ThemeResource ControlStrokeColorDefaultBrush}"/>
                             </Grid>
                         </ControlTemplate>
@@ -102,7 +117,7 @@
                 <Setter Property="Background" Value="{ThemeResource ControlFillColorDefaultBrush}"/>
                 <Setter Property="BorderBrush" Value="{ThemeResource ControlStrokeColorDefaultBrush}"/>
                 <Setter Property="BorderThickness" Value="1"/>
-                <Setter Property="CornerRadius" Value="7"/>
+                <Setter Property="CornerRadius" Value="4"/>
                 <Setter Property="Padding" Value="2"/>
             </Style>
             <Style x:Key="Caption" TargetType="TextBlock" BasedOn="{StaticResource CaptionTextBlockStyle}">

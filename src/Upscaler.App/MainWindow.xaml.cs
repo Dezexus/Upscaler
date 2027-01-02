@@ -6,8 +6,11 @@ using Microsoft.Graphics.Canvas;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Data;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.Windows.Storage.Pickers;
 using Windows.ApplicationModel.DataTransfer;
@@ -22,7 +25,8 @@ namespace UpscalerApp;
 public sealed partial class MainWindow : Window
 {
     const double BigMegapixels = 100;
-    const int MinWidth = 1060;
+    // при масштабе экрана 100 %; уже NarrowWidth параметры не помещаются рядом с просмотром и выезжают поверх него
+    const int MinWidth = 720, MinHeight = 560, NarrowWidth = 920, PanelWidth = 320;
     const int CompareSide = 448;  // сравнение считают все модели, поэтому кусок небольшой
 
     readonly Settings settings = Settings.Load();
@@ -46,6 +50,17 @@ public sealed partial class MainWindow : Window
     RunOptions? batchOptions;
     (string Key, QueueItem Item, string Model, string Size, Rect Region, string File)? preview;
     string previewStatus = "";   // строка состояния превью, к ней дописываются проценты
+    string activity = "";        // что считается для просмотра: превью, удаление объекта, проверка модели. Видно под картинкой
+    QueueItem? current;          // картинка в просмотре: выбрано в очереди может быть несколько, показана одна
+    List<(int Index, QueueItem Item)> removed = [];  // убранное из очереди, пока это можно вернуть
+    bool narrow, panelOpen;      // окно узкое; панель параметров выехала
+    bool resultShown;            // в просмотре есть результат или превью
+    double windowScale;          // масштаб экрана, для которого посчитаны наименьший размер окна и отступ заголовка
+    int windowInset;
+    QueueItem? menuTarget;       // по какой карточке открыли меню
+    readonly MenuFlyout queueMenu = new();
+    readonly MenuFlyoutItem menuOpen = new() { Text = "Открыть результат" }, menuShow = new() { Text = "Показать результат в папке" },
+        menuRemove = new() { Text = "Убрать из очереди", KeyboardAcceleratorTextOverride = "Delete" };
     readonly Queue<string> previewQueue = [];  // модели, которым ещё предстоит это же превью
     int previewTotal;
     int nextId, viewVersion;
@@ -73,7 +88,7 @@ public sealed partial class MainWindow : Window
         (detailTimer.Interval, detailTimer.IsRepeating) = (TimeSpan.FromMilliseconds(150), false);
         detailTimer.Tick += async (_, _) => await LoadDetails();
         View.ViewChanged += () => { UpdateZoom(); detailTimer.Start(); };  // Start начинает отсчёт заново
-        View.PanePicked += file => { if (AddModelButton.IsEnabled) { SelectModel(file); settings.Save(); } };
+        View.PanePicked += file => { if (!Busy && device != "") { SelectModel(file); settings.Save(); } };
         View.StrokesChanged += () => { UpdateAreas(); UpdateUi(); };
         View.AreaDrawn += points => View.AddArea(new Area(points, CurrentRule));
         View.PointPicked += PickColor;
@@ -85,7 +100,19 @@ public sealed partial class MainWindow : Window
             View.Hand = false;
             e.Handled = true;
         };
-        Activated += (_, e) => { if (e.WindowActivationState == WindowActivationState.Deactivated) View.Hand = false; };  // отпускание клавиши достанется другому окну
+        Activated += (_, e) =>
+        {
+            bool active = e.WindowActivationState != WindowActivationState.Deactivated;
+            TitleText.Opacity = active ? 1 : 0.5;  // заголовок неактивного окна тускнеет, как у всех окон Windows
+            if (!active) View.Hand = false;  // отпускание клавиши достанется другому окну
+        };
+        foreach (var group in new Panel[] { ModeGroup, ToolGroup, AreaGroup, FormatGroup, SaveGroup, ModelPanel }) MakeGroup(group);
+        menuOpen.Click += (_, _) => { if (menuTarget is { } i) OpenFile(i); };
+        menuShow.Click += (_, _) => { if (menuTarget?.ResultPath is { } path) ShowInFolder(path); };
+        menuRemove.Click += OnRemove;
+        foreach (var i in new MenuFlyoutItemBase[] { menuOpen, menuShow, new MenuFlyoutSeparator(), menuRemove }) queueMenu.Items.Add(i);
+        AppMessage.Closed += (_, _) => DropRemoved();
+        AutomationProperties.SetHelpText(View, "Стрелки двигают картинку, плюс и минус меняют масштаб, ноль вписывает картинку в окно");
         var delete = new KeyboardAccelerator { Key = VirtualKey.Delete };
         delete.Invoked += (_, e) => { if (RemoveButton.IsEnabled) OnRemove(this, new()); e.Handled = true; };
         Queue.KeyboardAccelerators.Add(delete);
@@ -103,15 +130,67 @@ public sealed partial class MainWindow : Window
         backend.Received += OnMessage;
         backend.Died += OnBackendDied;
         AppWindow.Closing += OnClosing;
-        Closed += (_, _) => { detailTimer.Stop(); SaveWindow(); settings.Save(); backend.Close(); foreach (var i in items) Forget(i); };
+        Closed += (_, _) => { detailTimer.Stop(); SaveWindow(); settings.Save(); backend.Close(); DropRemoved(); foreach (var i in items) Forget(i); };
+        Root.SizeChanged += (_, _) => FitLayout();
         Root.Loaded += (_, _) =>
         {
+            CopyTips(Root);
+            Root.XamlRoot.Changed += (_, _) => FitWindow();
+            FitWindow();
             backend.Start();
             AddPaths(Environment.GetCommandLineArgs().Skip(1));
             _ = SingleInstance.Listen(paths => DispatcherQueue.TryEnqueue(() => { shell.BringToFront(); AddPaths(paths); }));
         };
         StatusText.Text = "Запускаю нейросеть…";
         UpdateUi();
+    }
+
+    static Visibility When(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
+
+    /// Меняет строку состояния и сообщает об этом экранному диктору.
+    static void Say(TextBlock line, string text)
+    {
+        if (line.Text == text) return;
+        line.Text = text;
+        if (text != "") FrameworkElementAutomationPeer.FromElement(line)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+    }
+
+    /// Подсказки при наведении экранный диктор не читает, поэтому они дублируются в описание элемента.
+    static void CopyTips(object? node)
+    {
+        if (node is FrameworkElement e && ToolTipService.GetToolTip(e) is string tip && AutomationProperties.GetHelpText(e) == "")
+            AutomationProperties.SetHelpText(e, tip);
+        switch (node)
+        {
+            case Panel panel: foreach (var child in panel.Children) CopyTips(child); break;
+            case Border border: CopyTips(border.Child); break;
+            case Expander expander: CopyTips(expander.Header); CopyTips(expander.Content); break;
+            case Button { Flyout: Flyout flyout } button: CopyTips(button.Content); CopyTips(flyout.Content); break;
+            case ContentControl control: CopyTips(control.Content); break;
+        }
+    }
+
+    /// Переключатели «одно из нескольких»: Tab заходит в группу один раз, на выбранный, а внутри выбирают стрелками.
+    static void MakeGroup(Panel group)
+    {
+        group.TabFocusNavigation = KeyboardNavigationMode.Once;
+        group.GettingFocus += (_, e) =>
+        {
+            if (e.NewFocusedElement is not RadioButton { IsChecked: not true } || e.FocusState != FocusState.Keyboard) return;
+            if (e.OldFocusedElement is RadioButton from && group.Children.Contains(from)) return;  // стрелкой внутри группы
+            if (group.Children.OfType<RadioButton>().FirstOrDefault(r => r.IsChecked == true && r.IsEnabled) is { } picked) e.TrySetNewFocusedElement(picked);
+        };
+        group.PreviewKeyDown += (_, e) =>
+        {
+            int step = e.Key switch { VirtualKey.Left or VirtualKey.Up => -1, VirtualKey.Right or VirtualKey.Down => 1, _ => 0 };
+            var radios = group.Children.OfType<RadioButton>().Where(r => r.IsEnabled && r.Visibility == Visibility.Visible).ToList();
+            int at = radios.FindIndex(r => r.FocusState != FocusState.Unfocused);
+            if (step == 0 || at < 0) return;
+            e.Handled = true;
+            if (at + step < 0 || at + step >= radios.Count) return;
+            radios[at + step].Focus(FocusState.Keyboard);
+            radios[at + step].IsChecked = true;
+        };
     }
 
     // ---------- окно и настройки ----------
@@ -121,8 +200,8 @@ public sealed partial class MainWindow : Window
         (Root.RequestedTheme, AppWindow.TitleBar.PreferredTheme) = settings.Theme switch
         {
             "light" => (ElementTheme.Light, TitleBarTheme.Light),
-            "system" => (ElementTheme.Default, TitleBarTheme.UseDefaultAppMode),
-            _ => (ElementTheme.Dark, TitleBarTheme.Dark),
+            "dark" => (ElementTheme.Dark, TitleBarTheme.Dark),
+            _ => (ElementTheme.Default, TitleBarTheme.UseDefaultAppMode),
         };
     }
 
@@ -132,11 +211,65 @@ public sealed partial class MainWindow : Window
         var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary).WorkArea;
         int w = settings.Width > 0 ? settings.Width : area.Width * 3 / 4;
         int h = settings.Height > 0 ? settings.Height : area.Height * 4 / 5;
-        (w, h) = (Math.Clamp(w, MinWidth, area.Width), Math.Clamp(h, 640, area.Height));
+        // размеры окна Windows меряет в пикселях экрана, поэтому наименьший размер растёт вместе с масштабом
+        double k = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this)) / 96.0;
+        (w, h) = (Math.Clamp(w, Math.Min((int)(MinWidth * k), area.Width), area.Width), Math.Clamp(h, Math.Min((int)(MinHeight * k), area.Height), area.Height));
         AppWindow.MoveAndResize(new RectInt32(area.X + (area.Width - w) / 2, area.Y + (area.Height - h) / 2, w, h));
-        presenter.PreferredMinimumWidth = MinWidth;
-        presenter.PreferredMinimumHeight = 640;
         if (settings.Maximized) presenter.Maximize();
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32")] static extern uint GetDpiForWindow(nint window);
+
+    /// Наименьший размер окна и место под кнопки Windows в заголовке: оба зависят от масштаба экрана.
+    void FitWindow()
+    {
+        double k = Root.XamlRoot.RasterizationScale;
+        int inset = AppWindow.TitleBar.RightInset;
+        if ((k, inset) == (windowScale, windowInset)) return;
+        (windowScale, windowInset) = (k, inset);
+        var presenter = (OverlappedPresenter)AppWindow.Presenter;
+        (presenter.PreferredMinimumWidth, presenter.PreferredMinimumHeight) = ((int)(MinWidth * k), (int)(MinHeight * k));
+        double buttons = inset > 0 ? inset / k : 138;
+        TitleButtons.Margin = new Thickness(0, 0, buttons, 0);
+        TitleArea.Margin = new Thickness(0, 0, buttons + KeysButton.Width + SettingsButton.Width, 0);
+    }
+
+    /// В узком окне панель параметров не стоит рядом с просмотром, а выезжает поверх него по кнопке «Параметры».
+    void FitLayout()
+    {
+        bool now = Root.ActualWidth < NarrowWidth;
+        if (now == narrow) return;
+        (narrow, panelOpen) = (now, false);
+        SideColumn.Width = new GridLength(narrow ? 0 : PanelWidth);
+        Grid.SetColumn(SideHost, narrow ? 0 : 1);
+        Grid.SetColumnSpan(SideHost, narrow ? 2 : 1);
+        SideHost.Width = narrow ? PanelWidth : double.NaN;
+        SideHost.HorizontalAlignment = narrow ? HorizontalAlignment.Right : HorizontalAlignment.Stretch;
+        PanelBack.Visibility = When(narrow);
+        MainArea.Margin = new Thickness(16, 4, narrow ? 16 : 0, 0);
+        ShowPanel();
+        UpdateUi();
+    }
+
+    void ShowPanel()
+    {
+        SideHost.Visibility = When(!narrow || panelOpen);
+        PanelScrim.Visibility = When(narrow && panelOpen);
+    }
+
+    void OnPanelButton(object sender, RoutedEventArgs e)
+    {
+        panelOpen = !panelOpen;
+        ShowPanel();
+        if (panelOpen) DispatcherQueue.TryEnqueue(() => EraseExpander.Focus(FocusState.Programmatic));  // панель появится после разметки
+    }
+
+    void OnScrimTapped(object sender, TappedRoutedEventArgs e) => ClosePanel();
+
+    void ClosePanel()
+    {
+        panelOpen = false;
+        ShowPanel();
     }
 
     void SaveWindow()
@@ -149,12 +282,15 @@ public sealed partial class MainWindow : Window
 
     async void OnClosing(AppWindow sender, AppWindowClosingEventArgs e)
     {
-        if (!running || closeConfirmed) return;
+        int unsaved = items.Count(HasUnsavedEdits);
+        if (closeConfirmed || !running && unsaved == 0) return;
         e.Cancel = true;
         shell.BringToFront();  // окно могли закрывать с панели задач свёрнутым
         int left = batch.Count(i => i.State is ItemState.Waiting or ItemState.Working);
-        if (!await Ask("Обработка ещё идёт", $"Осталось картинок: {left}. Готовые файлы сохранены, текущая картинка пропадёт.",
-                "Прервать и закрыть", "Продолжить обработку")) return;
+        if (running ? !await Ask("Обработка ещё идёт", $"Осталось картинок: {left}. Готовые файлы сохранены, текущая картинка пропадёт.",
+                "Прервать и закрыть", "Продолжить обработку")
+            : !await Ask("Удалённые объекты не экспортированы", $"Картинок с такими правками: {unsaved}. После закрытия программы правки пропадут.",
+                "Закрыть без экспорта", "Вернуться")) return;
         closeConfirmed = true;
         Close();
     }
@@ -249,12 +385,6 @@ public sealed partial class MainWindow : Window
     }
 
     void OnExportClosed(object sender, object e) => settings.Save();
-
-    void OnExportNow(object sender, RoutedEventArgs e)
-    {
-        ExportFlyout.Hide();
-        OnStart(sender, e);
-    }
 
     /// Что и как сохранится: параметры спрятаны в меню, поэтому главное видно над кнопкой.
     void ShowExport()
@@ -393,6 +523,7 @@ public sealed partial class MainWindow : Window
             var hint = (TextBlock)((StackPanel)card.Content).Children[1];
             hint.Text = Hint(m, m.Scale >= NeedsScale);
             hint.Visibility = hint.Text == "" ? Visibility.Collapsed : Visibility.Visible;  // у встроенных моделей описания нет
+            AutomationProperties.SetHelpText(card, hint.Text);
             card.IsChecked = m.File == model;
         }
         ShowPatches();
@@ -407,15 +538,17 @@ public sealed partial class MainWindow : Window
         settings.Save();
     }
 
-    async void OnAddModel(object sender, RoutedEventArgs e)
+    /// Просят из настроек: там модели и добавляют, и удаляют.
+    async void AddModel()
     {
         var picker = new FileOpenPicker(AppWindow.Id);
         picker.FileTypeFilter.Add(".safetensors");
         picker.FileTypeFilter.Add(".pth");
-        if (await picker.PickSingleFileAsync() is not { } file) return;
+        if (await picker.PickSingleFileAsync() is not { } file || Busy) return;
         AppMessage.IsOpen = false;
         addingModel = true;
-        StatusText.Text = "Проверяю модель…";
+        activity = "Проверяю модель…";
+        ViewProgress.IsIndeterminate = true;
         backend.Send(new { cmd = "add_model", path = file.Path });
         UpdateUi();
     }
@@ -424,17 +557,74 @@ public sealed partial class MainWindow : Window
     {
         if (dialogOpen) return;
         dialogOpen = true;
+        bool addModel;
         try
         {
-            var dialog = new SettingsDialog(settings, models.Where(m => m.Own))
+            var dialog = new SettingsDialog(settings, models.Where(m => m.Own), !Busy && device != "")
                 { XamlRoot = Root.XamlRoot, RequestedTheme = Root.ActualTheme };
             dialog.ModelDeleted += () => backend.Send(new { cmd = "models" });
             dialog.ThemeChanged += () => { ApplyTheme(); dialog.RequestedTheme = Root.ActualTheme; };
             await dialog.ShowAsync();
+            addModel = dialog.AddModelRequested;
         }
         finally { dialogOpen = false; }
         settings.Save();
         UpdateUi();
+        if (addModel) AddModel();
+    }
+
+    static readonly (string Keys, string What)[] KeyList =
+    [
+        ("Очередь", ""),
+        ("Ctrl+O", "Добавить файлы"),
+        ("Ctrl+V", "Вставить картинку или файлы из буфера обмена"),
+        ("Ctrl+A", "Выбрать все картинки, когда фокус в очереди"),
+        ("Delete", "Убрать выбранные картинки, когда фокус в очереди"),
+        ("Ctrl+E", "Экспорт"),
+        ("Просмотр", ""),
+        ("P", "Превью видимого участка"),
+        ("Колесо мыши, + и −", "Масштаб"),
+        ("0 и 1", "Вписать в окно и 100 %"),
+        ("Стрелки", "Двигать картинку, когда фокус в просмотре; двигать границу «до» и «после», когда фокус на ней"),
+        ("Пробел и мышь", "Двигать картинку с любым инструментом"),
+        ("Двойной щелчок", "Вписать в окно или 100 %"),
+        ("Удаление объектов", ""),
+        ("V, B, A", "Просмотр, кисть, область"),
+        ("[ и ], Alt+колесо", "Размер кисти"),
+        ("Enter", "Удалить выделенное"),
+        ("Esc", "Снять выделение, затем выйти из инструмента"),
+        ("Ctrl+Z, Ctrl+Y", "Отменить и вернуть"),
+    ];
+
+    /// Клавиши одним списком: всплывающие подсказки видны не всем и не всегда.
+    async void OnKeys(object sender, RoutedEventArgs e)
+    {
+        if (dialogOpen) return;
+        dialogOpen = true;
+        var list = new Grid { ColumnSpacing = 24, RowSpacing = 8, Padding = new Thickness(0, 0, 16, 0), MaxWidth = 520 };
+        list.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        list.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        foreach (var (keys, what) in KeyList)
+        {
+            bool title = what == "";
+            var left = new TextBlock { Text = keys, Style = (Style)Application.Current.Resources[title ? "BodyStrongTextBlockStyle" : "BodyTextBlockStyle"] };
+            if (title) left.Margin = new Thickness(0, list.RowDefinitions.Count == 0 ? 0 : 8, 0, 0);
+            var right = new TextBlock { Text = what, TextWrapping = TextWrapping.Wrap, Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"] };
+            Grid.SetRow(left, list.RowDefinitions.Count);
+            Grid.SetRow(right, list.RowDefinitions.Count);
+            Grid.SetColumn(right, 1);
+            if (title) Grid.SetColumnSpan(left, 2);
+            list.RowDefinitions.Add(new() { Height = GridLength.Auto });
+            list.Children.Add(left);
+            if (!title) list.Children.Add(right);
+        }
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Root.XamlRoot, RequestedTheme = Root.ActualTheme, Title = "Клавиши", Content = new ScrollViewer { Content = list },
+            CloseButtonText = "Закрыть", DefaultButton = ContentDialogButton.Close,
+        };
+        try { await dialog.ShowAsync(); }
+        finally { dialogOpen = false; }
     }
 
     string ModelTitle(string file) => models.Find(m => m.File == file)?.Title ?? file;
@@ -455,7 +645,9 @@ public sealed partial class MainWindow : Window
     {
         settings.Compare = (string)((RadioButton)sender).Tag;
         if (!comparing && !erasing) View.Mode = Enum.Parse<CompareMode>(settings.Compare);
-        if (initialized) settings.Save();
+        if (!initialized) return;
+        settings.Save();
+        UpdateHint();
     }
 
     /// Обычный просмотр, сравнение моделей или кисть.
@@ -464,7 +656,6 @@ public sealed partial class MainWindow : Window
         if ((comparing, erasing) == (compare, erase)) return;
         (comparing, erasing) = (compare, erase);
         View.Mode = erase ? CompareMode.Erase : compare ? CompareMode.Models : Enum.Parse<CompareMode>(settings.Compare);
-        static Visibility When(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
         ModeHost.Visibility = When(!compare);
         EndCompareButton.Visibility = When(compare);
         if (!erase)
@@ -508,7 +699,11 @@ public sealed partial class MainWindow : Window
     // ---------- очередь ----------
 
     /// Готовые с теми же настройками повторно не обрабатываются.
-    List<QueueItem> Pending => items.Where(i => !IsReady(i, CurrentOptions)).ToList();
+    /// Файлы, которые не прочитались, в экспорт не идут: обрабатывать в них нечего.
+    List<QueueItem> Pending => items.Where(i => !i.Broken && !IsReady(i, CurrentOptions)).ToList();
+
+    /// Объекты удалены, а файла с этим ещё нет: правки живут только в окне.
+    static bool HasUnsavedEdits(QueueItem i) => i.Edits.Count > 0 && !(i.ResultPath is not null && i.ResultEdits == i.Edits[^1].File);
 
     static bool IsReady(QueueItem i, RunOptions options) => i.State == ItemState.Done && i.ResultOptions == options && i.ResultEdits == i.EditState;
 
@@ -529,6 +724,8 @@ public sealed partial class MainWindow : Window
     {
         if (await new FolderPicker(AppWindow.Id).PickSingleFolderAsync() is { } folder) AddPaths([folder.Path]);
     }
+
+    async void OnPaste(object sender, RoutedEventArgs e) => await Paste();
 
     void OnDragOver(object sender, DragEventArgs e)
     {
@@ -598,7 +795,7 @@ public sealed partial class MainWindow : Window
             }
         }
         if (list.GetArrayLength() == 0) ShowMessage(InfoBarSeverity.Informational, "В этой папке нет подходящих картинок.");
-        if (Queue.SelectedItem is null && added > 0) Queue.SelectedIndex = 0;
+        if (Queue.SelectedItems.Count == 0 && added > 0) Queue.SelectedIndex = 0;
         UpdateUi();
     }
 
@@ -616,27 +813,104 @@ public sealed partial class MainWindow : Window
         finally { thumbnailSlots.Release(); }
     }
 
-    void OnRemove(object sender, RoutedEventArgs e)
+    void OnRemove(object sender, RoutedEventArgs e) => RemoveItems(Queue.SelectedItems.Cast<QueueItem>().ToList());
+
+    /// Крестик на карточке.
+    void OnRemoveOne(object sender, RoutedEventArgs e)
     {
-        if (Queue.SelectedItem is not QueueItem item) return;
-        int index = Queue.SelectedIndex;
-        items.Remove(item);
-        Queue.SelectedIndex = Math.Min(index, items.Count - 1);
-        Forget(item);
+        if ((sender as FrameworkElement)?.DataContext is QueueItem item) RemoveItems([item]);
+    }
+
+    /// Убирает картинки из очереди. Если на них удалены объекты и это ещё не экспортировано, их можно вернуть:
+    /// иначе одно нажатие Delete стёрло бы всю работу.
+    void RemoveItems(List<QueueItem> list)
+    {
+        var gone = list.Select(i => (Index: items.IndexOf(i), Item: i)).Where(p => p.Index >= 0).OrderBy(p => p.Index).ToList();
+        if (gone.Count == 0 || Busy) return;
+        DropRemoved();
+        bool shown = gone.Any(p => p.Item == current);
+        if (shown) Queue.DeselectRange(new ItemIndexRange(0, (uint)items.Count));  // одно событие, а не по событию на картинку
+        foreach (var (_, item) in gone) items.Remove(item);
+        if (shown && items.Count > 0) Queue.SelectedIndex = Math.Min(gone[0].Index, items.Count - 1);
+        if (gone.Any(p => HasUnsavedEdits(p.Item)))
+        {
+            ShowMessage(InfoBarSeverity.Warning, gone.Count == 1 ? $"Убрано из очереди: {gone[0].Item.Name}. Удалённые на картинке объекты не экспортированы."
+                : $"Убрано из очереди: {gone.Count}. На части картинок удалённые объекты не экспортированы.", action: ("Вернуть в очередь", RestoreRemoved));
+            removed = gone;  // после ShowMessage: оно забывает убранное раньше
+        }
+        else foreach (var (_, item) in gone) Forget(item);
         UpdateUi();
     }
 
-    void OnClear(object sender, RoutedEventArgs e)
+    void RestoreRemoved()
     {
+        var back = removed;
+        removed = [];
+        AppMessage.IsOpen = false;
+        var known = items.Select(i => i.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        QueueItem? first = null;
+        foreach (var (index, item) in back)
+        {
+            if (!known.Add(item.FilePath)) { Forget(item); continue; }  // файл успели добавить заново
+            items.Insert(Math.Min(index, items.Count), item);
+            first ??= item;
+        }
+        if (first is not null)
+        {
+            Queue.SelectedItem = first;
+            Queue.ScrollIntoView(first);
+        }
+        UpdateUi();
+    }
+
+    /// Убранное из очереди больше не вернуть: освобождает его картинки и файлы правок.
+    void DropRemoved()
+    {
+        var old = removed;
+        removed = [];
+        foreach (var (_, item) in old) Forget(item);
+    }
+
+    async void OnClear(object sender, RoutedEventArgs e)
+    {
+        int unsaved = items.Count(HasUnsavedEdits);
+        if (unsaved > 0 && !await Ask("Очистить очередь?",
+                $"Картинок с удалёнными объектами, которые ещё не экспортированы: {unsaved}. Эти правки пропадут. Сами файлы останутся на месте.",
+                "Очистить", "Отмена")) return;
         var old = items.ToList();
         items.Clear();
         old.ForEach(Forget);
         UpdateUi();
     }
 
+    void OnSelectAll(object sender, RoutedEventArgs e) => Queue.SelectAll();
+
     void OnShowInFolder(object sender, RoutedEventArgs e)
     {
         if (Selected?.ResultPath is { } path) ShowInFolder(path);
+    }
+
+    void OnOpenResult(object sender, RoutedEventArgs e)
+    {
+        if (Selected is { } item) OpenFile(item);
+    }
+
+    /// Правая кнопка мыши или клавиша меню на карточке.
+    void OnQueueMenu(UIElement sender, ContextRequestedEventArgs e)
+    {
+        QueueItem? item = null;
+        var source = e.OriginalSource as DependencyObject;
+        for (var at = source; at is not null && item is null && !ReferenceEquals(at, Queue); at = VisualTreeHelper.GetParent(at))
+            if (at is ListViewItem card) item = Queue.ItemFromContainer(card) as QueueItem;
+        if (item is null) return;
+        e.Handled = true;
+        if (!Queue.SelectedItems.Contains(item)) Queue.SelectedItem = item;
+        menuTarget = item;
+        menuOpen.IsEnabled = menuShow.IsEnabled = item.ResultPath is not null;
+        menuRemove.IsEnabled = RemoveButton.IsEnabled;
+        menuRemove.Text = Queue.SelectedItems.Count > 1 ? $"Убрать из очереди: {Queue.SelectedItems.Count}" : "Убрать из очереди";
+        if (e.TryGetPosition(Queue, out var point)) queueMenu.ShowAt(Queue, new Microsoft.UI.Xaml.Controls.Primitives.FlyoutShowOptions { Position = point });
+        else queueMenu.ShowAt(source as FrameworkElement ?? Queue);
     }
 
     void ShowInFolder(string path)
@@ -648,7 +922,11 @@ public sealed partial class MainWindow : Window
     /// Открывает результат, а если его ещё нет - исходник.
     void OnQueueDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
     {
-        if ((e.OriginalSource as FrameworkElement)?.DataContext is not QueueItem item) return;
+        if ((e.OriginalSource as FrameworkElement)?.DataContext is QueueItem item) OpenFile(item);
+    }
+
+    void OpenFile(QueueItem item)
+    {
         try { Process.Start(new ProcessStartInfo(item.ResultPath ?? item.FilePath) { UseShellExecute = true }); }
         catch (Exception ex)
         {
@@ -680,9 +958,21 @@ public sealed partial class MainWindow : Window
 
     // ---------- просмотр ----------
 
-    QueueItem? Selected => Queue.SelectedItem as QueueItem;
+    /// Картинка в просмотре. К ней относятся кисть, превью и поля размера.
+    QueueItem? Selected => current;
 
-    async void OnSelectionChanged(object sender, SelectionChangedEventArgs e)
+    /// Выбрать можно несколько картинок, показана одна: та, по которой щёлкнули последней.
+    void OnSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        var chosen = Queue.SelectedItems;
+        var next = e.AddedItems.Count == 1 ? e.AddedItems[0] as QueueItem
+            : current is not null && chosen.Contains(current) ? current : chosen.FirstOrDefault() as QueueItem;
+        if (next == current) { UpdateUi(); return; }  // картинка та же: её не перечитываем, мазки остаются
+        current = next;
+        ShowCurrent();
+    }
+
+    async void ShowCurrent()
     {
         int version = ++viewVersion;
         var item = Selected;
@@ -823,9 +1113,30 @@ public sealed partial class MainWindow : Window
         bool probe = !same && item is not null && item.Patches.Any(p => p.Model == model && p.Size == OutSize);
         var result = probe ? $"После: {ModelTitle(model!)}, {SizeTitle(OutSize)}{StrengthTitle(settings.Strength)}"
             : item?.ResultOptions is { } r ? (r.Size == OutputSize.AsIs ? "После: без увеличения" : $"После: {ModelTitle(r.Model)}, {SizeTitle(r.Size)}{StrengthTitle(r.Strength)}") + (same ? "" : item.ResultEdits != item.EditState ? " · до изменения картинки" : " · прежние настройки") : "";
-        bool canTry = !AsIs && backendReady && !running && !previewing && erasure is null && device != "" && model is not null;
-        View.SetLabels(result, result != "" ? "" : canTry ? "Исходник. Чтобы увидеть результат, нажмите «Превью» или «Экспорт»" : "Исходник");
-        ModeSlider.IsEnabled = ModeSide.IsEnabled = ModeResult.IsEnabled = result != "" && !erasing;
+        View.SetLabels(result, result != "" ? "" : "Исходник");
+        resultShown = result != "";
+        ModeSlider.IsEnabled = ModeSide.IsEnabled = ModeResult.IsEnabled = resultShown && !erasing;
+        UpdateHint();
+    }
+
+    /// Строка под картинкой: что сейчас считается или что можно сделать. Раньше это рисовалось поверх картинки,
+    /// и экранный диктор этого не видел.
+    void UpdateHint()
+    {
+        int strokes = View.Strokes.Count;
+        bool empty = strokes > 0 && View.Strokes.All(s => s is Area { Mask: null } a && a.Shown == a.Rule);
+        Say(HintText, activity != "" ? activity
+            : !View.HasImage ? ""
+            : erasing ? (!EraseSwitch.IsOn ? "Удаление объектов выключено"
+                : Busy || device == "" ? "Кисть сейчас недоступна"
+                : empty ? "В этой области такого цвета нет. Увеличьте допуск или выберите другой цвет"
+                : strokes > 0 ? "Красное будет удалено: нажмите Enter. Можно выделить ещё"
+                : View.AreaTool ? "Обведите область, например вокруг надписи" : "Закрасьте лишнее с небольшим запасом")
+            : comparing ? (View.HasPanes ? "Щёлкните по лучшему варианту или выберите модель в списке"
+                : "Приблизьте важное место, например лицо, и нажмите «Сравнить модели»")
+            : resultShown ? (settings.Compare == "Slider" ? "Потяните границу на картинке, чтобы сравнить «до» и «после»" : "")
+            : AsIs ? "Увеличение выключено: «Экспорт» сохранит картинку в исходном размере"
+            : PreviewButton.IsEnabled ? "Исходник. Приблизьте важное место и нажмите «Превью участка», чтобы увидеть результат" : "");
     }
 
     static string SizeTitle(string size) => OutputSize.Short(size).Replace('.', ',');
@@ -833,6 +1144,8 @@ public sealed partial class MainWindow : Window
     void UpdateZoom() => ZoomText.Text = View.HasImage ? $"{View.Percent:0} %" : "";
     void OnFit(object sender, RoutedEventArgs e) => View.Fit();
     void OnActualSize(object sender, RoutedEventArgs e) => View.ShowActualSize();
+    void OnZoomIn(object sender, RoutedEventArgs e) => View.ZoomBy(1.25);
+    void OnZoomOut(object sender, RoutedEventArgs e) => View.ZoomBy(0.8);
 
     void OnPreview(object sender, RoutedEventArgs e)
     {
@@ -866,8 +1179,9 @@ public sealed partial class MainWindow : Window
         var target = Path.Combine(Path.GetTempPath(), $"upscaler-{key}.png");
         preview = (key, item, file, OutSize, region, target);
         previewing = true;
-        StatusText.Text = previewStatus = previewTotal == 0 ? "Считаю превью…"
+        activity = previewStatus = previewTotal == 0 ? "Считаю превью…"
             : $"Считаю превью: {ModelTitle(file)}, {previewTotal - previewQueue.Count} из {previewTotal}…";
+        ViewProgress.IsIndeterminate = true;
         backend.Send(new
         {
             cmd = "preview", key, path = item.FilePath, model = file, size = OutSize, device, target,
@@ -904,7 +1218,7 @@ public sealed partial class MainWindow : Window
                 previewQueue.Clear();
                 preview = null;
                 previewing = false;
-                ShowReady();
+                activity = "";
                 ShowPatches();
                 UpdateUi();
             }
@@ -926,7 +1240,8 @@ public sealed partial class MainWindow : Window
     void OnKeyDown(object sender, KeyRoutedEventArgs e)
     {
         var focused = FocusManager.GetFocusedElement(Root.XamlRoot);
-        if (focused is TextBox) return;
+        // в поле ввода и в списке клавиши нужны им самим; меню и параметры экспорта - отдельные всплывающие окна
+        if (dialogOpen || focused is TextBox or ComboBox or ComboBoxItem || !InWindow(focused)) return;
         // до кнопки дошли клавишей Tab: пробел и Enter нажимают её
         bool onButton = focused is Control { FocusState: FocusState.Keyboard } && !ReferenceEquals(focused, View);
         if (e.Key == VirtualKey.Space)
@@ -935,31 +1250,89 @@ public sealed partial class MainWindow : Window
             View.Hand = e.Handled = true;
             return;
         }
-        if (!erasing) return;
         bool Down(VirtualKey key) => Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
         bool control = Down(VirtualKey.Control);
-        const VirtualKey openBracket = (VirtualKey)219, closeBracket = (VirtualKey)221;
+        if (Down(VirtualKey.Menu)) return;
+        const VirtualKey openBracket = (VirtualKey)219, closeBracket = (VirtualKey)221, plus = (VirtualKey)187, minus = (VirtualKey)189;
         switch (e.Key)
         {
+            case VirtualKey.F1:
+                OnKeys(this, new());
+                break;
+            case VirtualKey.O when control:
+                OnAddFiles(this, new());
+                break;
+            case VirtualKey.E when control:
+                if (StartButton.IsEnabled) OnStart(this, new());
+                break;
             case VirtualKey.Z when control && !Down(VirtualKey.Shift):
                 if (UndoButton.IsEnabled) OnUndo(this, new());
                 break;
             case VirtualKey.Z or VirtualKey.Y when control:
                 if (RedoButton.IsEnabled) OnRedo(this, new());
                 break;
-            case VirtualKey.Enter when !onButton:
+            case plus or VirtualKey.Add:
+                if (View.HasImage) View.ZoomBy(1.25);
+                break;
+            case minus or VirtualKey.Subtract:
+                if (View.HasImage) View.ZoomBy(0.8);
+                break;
+            case VirtualKey.Number0 or VirtualKey.NumberPad0:
+                if (View.HasImage) View.Fit();
+                break;
+            case VirtualKey.Number1 or VirtualKey.NumberPad1 when !control:
+                if (View.HasImage) View.ShowActualSize();
+                break;
+            case VirtualKey.P when !control:
+                if (PreviewButton.IsEnabled) OnPreview(this, new());
+                break;
+            case VirtualKey.V when !control:
+                PickTool(ViewTool);
+                break;
+            case VirtualKey.B when !control:
+                PickTool(BrushTool);
+                break;
+            case VirtualKey.A when !control:
+                PickTool(AreaTool);
+                break;
+            case VirtualKey.Enter when erasing && !onButton:
                 if (ApplyEraseButton.IsEnabled) OnApplyErase(this, new());
                 break;
             case VirtualKey.Escape:
-                if (erasure is not null) break;
-                AppMessage.IsOpen = false;
-                if (View.Strokes.Count > 0) View.ClearStrokes(); else ViewTool.IsChecked = true;
+                if (narrow && panelOpen) ClosePanel();
+                else if (erasing && erasure is null)
+                {
+                    AppMessage.IsOpen = false;
+                    if (View.Strokes.Count > 0) View.ClearStrokes(); else ViewTool.IsChecked = true;
+                }
+                else if (comparing) OnEndCompare(this, new());
+                else if (!erasing) return;
                 break;
-            case openBracket: StepBrush(-1); break;
-            case closeBracket: StepBrush(1); break;
+            case openBracket when erasing:
+                StepBrush(-1);
+                break;
+            case closeBracket when erasing:
+                StepBrush(1);
+                break;
             default: return;
         }
         e.Handled = true;
+    }
+
+    /// Элемент лежит в самом окне, а не во всплывающем меню или панели.
+    bool InWindow(object? element)
+    {
+        for (var at = element as DependencyObject; at is not null; at = VisualTreeHelper.GetParent(at))
+            if (ReferenceEquals(at, Root)) return true;
+        return element is null;
+    }
+
+    /// Инструмент клавишей: блок удаления раскрывается, чтобы были видны его настройки.
+    void PickTool(RadioButton tool)
+    {
+        if (!tool.IsEnabled || !View.HasImage) return;
+        if (tool != ViewTool) EraseExpander.IsExpanded = true;
+        tool.IsChecked = true;
     }
 
     // ---------- область и цвет ----------
@@ -981,12 +1354,12 @@ public sealed partial class MainWindow : Window
             if (comparing && previewing && !stopping) OnStop(this, new());
         }
         if (erase != erasing) SetView(erase: erase);
-        static Visibility When(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
         BrushOptions.Visibility = When(erase && !View.AreaTool);
         AreaOptions.Visibility = When(erase && View.AreaTool);
         ApplyEraseButton.Visibility = When(erase);
         UpdateUi();
-        if (erase) View.Focus(FocusState.Programmatic);
+        // кто выбирает инструмент стрелками, остаётся в группе; после щелчка фокус уходит в просмотр, чтобы Enter удалял выделенное
+        if (erase && (sender as Control)?.FocusState != FocusState.Keyboard) View.Focus(FocusState.Programmatic);
     }
 
     AreaRule CurrentRule => AreaAll.IsChecked == true ? new(null, 0, 0)
@@ -1026,7 +1399,8 @@ public sealed partial class MainWindow : Window
     void ShowPicked(int[] c)
     {
         ownColor = string.Join(',', c);
-        ColorSwatch.Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, (byte)c[0], (byte)c[1], (byte)c[2]));
+        ColorSwatch.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(255, (byte)c[0], (byte)c[1], (byte)c[2]));
+        ColorIcon.Foreground = new SolidColorBrush(0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2] > 140 ? Microsoft.UI.Colors.Black : Microsoft.UI.Colors.White);
         if (AreaOwn.IsChecked == true) ChangeRule();
     }
 
@@ -1077,7 +1451,7 @@ public sealed partial class MainWindow : Window
     {
         if (View is null || BrushText is null) return;  // окно ещё создаётся
         View.BrushSize = e.NewValue;
-        BrushText.Text = $"{e.NewValue:0}";
+        BrushText.Text = $"{e.NewValue:0} px";
     }
 
     void OnApplyErase(object sender, RoutedEventArgs e)
@@ -1087,7 +1461,8 @@ public sealed partial class MainWindow : Window
         var target = Path.Combine(Path.GetTempPath(), $"upscaler-{key}.png");
         erasure = (key, item, target);
         AppMessage.IsOpen = false;
-        StatusText.Text = "Удаляю объект…";
+        activity = "Удаляю объект и дорисовываю фон…";
+        ViewProgress.IsIndeterminate = true;
         backend.Send(new
         {
             cmd = "erase", key, path = item.FilePath, device, target,
@@ -1127,7 +1502,7 @@ public sealed partial class MainWindow : Window
         {
             if (!ok) DeleteQuietly(p.File);
             erasure = null;
-            ShowReady();
+            activity = "";
             ShowPatches();
             UpdateUi();
         }
@@ -1190,6 +1565,7 @@ public sealed partial class MainWindow : Window
 
     async void OnStart(object sender, RoutedEventArgs e)
     {
+        ExportFlyout.Hide();
         if (HasUnusedStrokes()) return;
         var list = Pending;
         var big = list.Where(i => i.Megapixels(OutSize) > BigMegapixels).ToList();
@@ -1236,8 +1612,9 @@ public sealed partial class MainWindow : Window
     {
         stopping = true;
         backend.Send(new { cmd = "stop" });
-        StopButton.IsEnabled = false;
-        StatusText.Text = "Останавливаю после текущего фрагмента…";
+        if (running) Say(StatusText, "Останавливаю после текущего фрагмента…");
+        else activity = "Останавливаю превью…";
+        UpdateUi();
     }
 
     /// Общий прогресс считается по площади: большие картинки весят больше.
@@ -1282,12 +1659,14 @@ public sealed partial class MainWindow : Window
                 break;
             case "models":
                 var added = m.GetProperty("added").GetString();
-                if (addingModel) { addingModel = false; ShowReady(); }
+                addingModel = false;
+                activity = "";
                 ShowModels(m.GetProperty("items"), added);
+                if (added is not null) ShowMessage(InfoBarSeverity.Success, $"Модель добавлена и выбрана: {ModelTitle(added)}");
                 break;
             case "model_error":
                 addingModel = false;
-                ShowReady();
+                activity = "";
                 ShowMessage(InfoBarSeverity.Error, Text("message"));
                 UpdateUi();
                 break;
@@ -1325,7 +1704,9 @@ public sealed partial class MainWindow : Window
                 ShowProgress(item, m.GetProperty("done").GetDouble() / m.GetProperty("total").GetDouble());
                 break;
             case "preview_progress" when preview is { } p && p.Key == Text("key") && !stopping:
-                StatusText.Text = $"{previewStatus} {100 * m.GetProperty("done").GetInt32() / m.GetProperty("total").GetInt32()} %";
+                double part = m.GetProperty("done").GetDouble() / m.GetProperty("total").GetDouble();
+                HintText.Text = activity = $"{previewStatus} {part * 100:0} %";  // без объявления диктору: проценты меняются слишком часто
+                (ViewProgress.IsIndeterminate, ViewProgress.Value) = (false, part);
                 break;
             case "file_done" when Item() is { } item:
                 item.SetState(ItemState.Done);
@@ -1357,6 +1738,7 @@ public sealed partial class MainWindow : Window
         var text = stopped ? $"Остановлено. Готово: {done} из {batch.Count}"
             : batch.Count == 1 && done == 1 ? $"Готово: {batch[0].Name}" : $"Готово: {done} из {batch.Count}";
         if (failed > 0) text += $", с ошибкой: {failed}";
+        if (items.Count(i => i.Broken) is > 0 and var skipped) text += $". Пропущено нечитаемых файлов: {skipped}";
         ShowMessage(failed > 0 ? InfoBarSeverity.Warning : stopped ? InfoBarSeverity.Informational : InfoBarSeverity.Success, text,
             result);
         ShowReady();
@@ -1447,11 +1829,12 @@ public sealed partial class MainWindow : Window
             preview = null;
             previewQueue.Clear();
             previewing = addingModel = false;
+            activity = "";
             DropErasure();
             ShowPatches();
             ShowMessage(InfoBarSeverity.Error, "Обработка аварийно прервалась. Она перезапущена, попробуйте ещё раз.");
         }
-        StatusText.Text = "Перезапускаю нейросеть…";
+        Say(StatusText, "Перезапускаю нейросеть…");
         backend.Start();
         UpdateUi();
     }
@@ -1492,12 +1875,12 @@ public sealed partial class MainWindow : Window
     }
 
 
-    void ShowReady() => StatusText.Text = device switch
+    void ShowReady() => Say(StatusText, device switch
     {
         "cuda" => "",
         "cpu" => "Медленный режим: процессор",
         _ => "Видеокарта недоступна",
-    };
+    });
 
     void Fail(string message)
     {
@@ -1505,6 +1888,7 @@ public sealed partial class MainWindow : Window
         if (running) shell.Flash();
         SetRunning(false);
         previewing = addingModel = false;
+        activity = "";
         DropErasure();
         foreach (var item in batch.Where(i => i.State == ItemState.Working)) item.SetState(ItemState.Error, "Обработка прервалась");
         StatusText.Text = "";
@@ -1514,30 +1898,41 @@ public sealed partial class MainWindow : Window
 
     // ---------- общее состояние окна ----------
 
+    /// Идёт что-то, во время чего настройки и очередь менять нельзя.
+    bool Busy => running || previewing || addingModel || erasure is not null || !backendReady;
+
     void UpdateUi()
     {
         if (!initialized) return;
         var item = Selected;
         var pending = Pending;
-        bool busy = running || previewing || addingModel || erasure is not null || !backendReady, any = items.Count > 0;
+        bool busy = Busy, any = items.Count > 0;
+        int failed = items.Count(i => i.State == ItemState.Error), chosen = Queue.SelectedItems.Count;
 
-        EmptyPanel.Visibility = any ? Visibility.Collapsed : Visibility.Visible;
-        QueuePanel.Visibility = Toolbar.Visibility = any ? Visibility.Visible : Visibility.Collapsed;
+        EmptyPanel.Visibility = When(!any);
+        QueuePanel.Visibility = Toolbar.Visibility = When(any);
         QueueTitle.Text = $"Очередь: {items.Count}";
+        QueueSummary.Text = string.Join(" · ", new[] { $"к экспорту {pending.Count}", failed > 0 ? $"с ошибкой {failed}" : "", chosen > 1 ? $"выбрано {chosen}" : "" }.Where(t => t != ""));
         var options = CurrentOptions;
-        foreach (var i in items) i.SetStale(i.State == ItemState.Done && !IsReady(i, options));
+        foreach (var i in items)
+        {
+            i.SetStale(i.State == ItemState.Done && !IsReady(i, options));
+            i.SetCanRemove(!busy);
+        }
         ItemError.IsOpen = item?.Error is not null;
         ItemError.Message = item is null ? "" : $"{item.Name}: {item.Error}";
+        AutomationProperties.SetName(View, item is null ? "Просмотр" : $"Просмотр: {item.Name}");
 
-        foreach (var c in UpscalePanel.Children.OfType<Border>().Select(b => b.Child).OfType<Grid>()
-                     .SelectMany(g => g.Children).OfType<Control>()) c.IsEnabled = !busy;
+        // узкое окно: лишнее с панели над картинкой уходит, экспорт появляется над очередью
+        ZoomOutButton.Visibility = ZoomInButton.Visibility = ActualButton.Visibility = RemoveButton.Visibility = When(!narrow);
+        PanelButton.Visibility = When(narrow);
+        PreviewText.Text = narrow ? "Превью" : "Превью участка";
+
         foreach (var card in ModelPanel.Children.OfType<RadioButton>()) card.IsEnabled = !busy && ((ModelInfo)card.Tag).Scale >= NeedsScale;
         ScaleSlider.IsEnabled = StrengthSlider.IsEnabled = !busy;
         ShowSize();
         DoneBox.SelectedIndex = settings.ShutDownWhenDone ? 2 : settings.OpenWhenDone ? 1 : 0;
-        SizeHint.Visibility = settings.Size == "1x" ? Visibility.Visible : Visibility.Collapsed;
-        SidePanel.Padding = new Thickness(16, any ? 46 : 8, 16, 16);  // вровень с верхом просмотра
-        PreviewButton.Visibility = any ? Visibility.Visible : Visibility.Collapsed;
+        SizeHint.Visibility = When(settings.Size == "1x");
         UpscaleSwitch.IsEnabled = !busy;
         UpscaleSummary.Text = AsIs ? "Выключено" : SizeTitle(settings.Size) + (model is null ? "" : $" · {ModelTitle(model)}");
         EraseSwitch.IsEnabled = !busy;
@@ -1545,25 +1940,32 @@ public sealed partial class MainWindow : Window
         EraseSummary.Text = (edits > 0 ? $"Удалений: {edits}" : EraseSwitch.IsOn ? "Кистью или по цвету" : "Выключено")
             + (edits > 0 && !EraseSwitch.IsOn ? ", выключены" : "");
         ShowExport();
-        AddModelButton.IsEnabled = !busy && device != "";
-        FolderButton.IsEnabled = SettingsButton.IsEnabled = !busy;
-        FolderButton.Visibility = settings.ToFolder ? Visibility.Visible : Visibility.Collapsed;
+        // параметры экспорта во время обработки видны, но менять можно только «Когда всё готово»
+        FormatPng.IsEnabled = FormatJpg.IsEnabled = FormatWebp.IsEnabled = QualitySlider.IsEnabled = SaveBeside.IsEnabled = SaveFolder.IsEnabled
+            = FolderButton.IsEnabled = NamingBox.IsEnabled = SuffixBox.IsEnabled = MetaBox.IsEnabled = !busy;
+        FolderButton.Visibility = When(settings.ToFolder);
         FolderText.Text = settings.Folder ?? "";
         ToolTipService.SetToolTip(FolderButton, settings.Folder);
 
         var s = OutSize;
         TotalText.Text = !any ? "" : $"К экспорту: {pending.Count}";
         int big = pending.Count(i => i.Megapixels(s) > BigMegapixels);
-        BigWarning.Visibility = big > 0 ? Visibility.Visible : Visibility.Collapsed;
+        BigWarning.Visibility = When(big > 0);
         BigWarning.Text = $"Очень больших картинок: {big}. Это долго и займёт много места";
 
-        ProgressPanel.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
-        StartButton.IsEnabled = !busy && (AsIs || device != "" && model is not null) && pending.Count > 0;
-        ExportNowButton.IsEnabled = StartButton.IsEnabled;
-        ExportOptionsButton.IsEnabled = !busy;
-        StopButton.Visibility = running || previewing ? Visibility.Visible : Visibility.Collapsed;
-        StopButton.IsEnabled = (running || previewing) && backendReady && !stopping;
-        ShowButton.IsEnabled = item?.ResultPath is not null;
+        ProgressPanel.Visibility = When(running);
+        StartButton.IsEnabled = NarrowStartButton.IsEnabled = !busy && (AsIs || device != "" && model is not null) && pending.Count > 0;
+        StopButton.IsEnabled = NarrowStopButton.IsEnabled = running && backendReady && !stopping;
+        StartButton.Visibility = When(!running);
+        StopButton.Visibility = When(running);
+        NarrowStartButton.Visibility = When(narrow && !running);
+        NarrowStopButton.Visibility = When(narrow && running);
+        var chevron = (Style)Application.Current.Resources[running ? "DefaultButtonStyle" : "AccentButtonStyle"];  // рядом с «Остановить» акцент не нужен
+        if (ExportOptionsButton.Style != chevron) ExportOptionsButton.Style = chevron;
+        PreviewStopButton.Visibility = When(previewing);
+        PreviewStopButton.IsEnabled = backendReady && !stopping;
+        ViewProgress.Visibility = When(previewing || addingModel || erasure is not null);
+        MenuOpen.IsEnabled = MenuShow.IsEnabled = item?.ResultPath is not null;
         PreviewButton.IsEnabled = !busy && !AsIs && device != "" && model is not null && View.HasImage;
         CompareButton.IsEnabled = PreviewButton.IsEnabled;
         View.CanPaint = erasing && EraseSwitch.IsOn && !busy && device != "" && View.HasImage;
@@ -1574,32 +1976,33 @@ public sealed partial class MainWindow : Window
         ApplyEraseButton.IsEnabled = View.CanPaint && strokes > 0 && !empty;
         ViewTool.IsEnabled = BrushTool.IsEnabled = AreaTool.IsEnabled = AreaAll.IsEnabled = AreaWhite.IsEnabled = AreaBlack.IsEnabled = AreaOwn.IsEnabled =
             ToleranceSlider.IsEnabled = GrowSlider.IsEnabled = BrushSlider.IsEnabled = erasure is null && EraseSwitch.IsOn;
-        EraseRing.Visibility = erasure is not null ? Visibility.Visible : Visibility.Collapsed;
+        EraseRing.Visibility = When(erasure is not null);
         ApplyEraseText.Text = erasure is not null ? "Удаляю…" : "Удалить выделенное";
-        View.SetHint(erasure is not null ? "Удаляю и дорисовываю фон…"
-            : !EraseSwitch.IsOn ? "Удаление объектов выключено"
-            : busy || device == "" ? "Кисть сейчас недоступна"
-            : empty ? "В этой области такого цвета нет. Увеличьте допуск или выберите другой цвет"
-            : strokes > 0 ? "Красное будет удалено. Можно выделить ещё"
-            : View.AreaTool ? "Обведите область, например вокруг надписи" : "Закрасьте лишнее с небольшим запасом");
-        CompareButton.Visibility = models.Count(m => m.Scale >= NeedsScale) > 1 ? Visibility.Visible : Visibility.Collapsed;
-        RemoveButton.IsEnabled = !busy && item is not null;
-        ClearButton.IsEnabled = !busy;
-        FitButton.IsEnabled = ActualButton.IsEnabled = View.HasImage;
+        CompareButton.Visibility = When(models.Count(m => m.Scale >= NeedsScale) > 1);
+        RemoveButton.IsEnabled = MenuRemove.IsEnabled = !busy && chosen > 0;
+        MenuClear.IsEnabled = !busy && any;
+        FitButton.IsEnabled = ActualButton.IsEnabled = ZoomInButton.IsEnabled = ZoomOutButton.IsEnabled = View.HasImage;
         UpdateZoom();
         UpdateView();
     }
 
     /// result - готовый файл: рядом с сообщением появится кнопка, которая покажет его в папке.
-    void ShowMessage(InfoBarSeverity severity, string text, string? result = null)
+    /// action - своя кнопка, например «Вернуть в очередь».
+    void ShowMessage(InfoBarSeverity severity, string text, string? result = null, (string Label, Action Run)? action = null)
     {
-        Button? open = null;
+        DropRemoved();  // «Вернуть» из прежнего сообщения больше не нажать
+        Button? button = null;
         if (result is not null)
         {
-            open = new Button { Content = "Открыть папку" };
-            open.Click += (_, _) => ShowInFolder(result);
+            button = new Button { Content = "Показать в папке" };
+            button.Click += (_, _) => ShowInFolder(result);
         }
-        AppMessage.ActionButton = open;
+        else if (action is { } a)
+        {
+            button = new Button { Content = a.Label };
+            button.Click += (_, _) => a.Run();
+        }
+        AppMessage.ActionButton = button;
         (AppMessage.Severity, AppMessage.Message, AppMessage.IsOpen) = (severity, text, true);
     }
 

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -8,27 +9,28 @@ namespace UpscalerApp;
 /// То, что меняют редко. Действует сразу, на диск настройки пишет окно, когда диалог закрыт.
 public sealed partial class SettingsDialog : ContentDialog
 {
-    static readonly string[] Themes = ["dark", "light", "system"];
+    static readonly string[] Themes = ["system", "light", "dark"];
 
     readonly Settings settings;
+    readonly bool canChangeModels;
     readonly bool ready;  // до этого момента события полей - не от пользователя
 
     public event Action? ModelDeleted, ThemeChanged;
+    /// Попросили добавить модель: файл выбирает и проверяет окно, когда диалог закроется.
+    public bool AddModelRequested { get; private set; }
 
-    public SettingsDialog(Settings settings, IEnumerable<ModelInfo> own)
+    /// canChangeModels - нейросеть запущена и ничем не занята.
+    public SettingsDialog(Settings settings, IEnumerable<ModelInfo> own, bool canChangeModels)
     {
         this.settings = settings;
+        this.canChangeModels = canChangeModels;
         InitializeComponent();
-        DoneBox.SelectedIndex = settings.ShutDownWhenDone ? 2 : settings.OpenWhenDone ? 1 : 0;
         ThemeBox.SelectedIndex = Math.Max(0, Array.IndexOf(Themes, settings.Theme));
         foreach (var m in own) ModelList.Children.Add(Row(m));
+        AddModelButton.IsEnabled = canChangeModels;
         ShowHint();
+        VersionText.Text = $"Upscaler {typeof(App).Assembly.GetName().Version?.ToString(3)}";
         ready = true;
-    }
-
-    void OnDoneChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (ready) (settings.OpenWhenDone, settings.ShutDownWhenDone) = (DoneBox.SelectedIndex == 1, DoneBox.SelectedIndex == 2);
     }
 
     void OnThemeChanged(object sender, SelectionChangedEventArgs e)
@@ -38,14 +40,35 @@ public sealed partial class SettingsDialog : ContentDialog
         ThemeChanged?.Invoke();
     }
 
-    void ShowHint() => ModelHint.Text = ModelList.Children.Count == 0
-        ? "Своих моделей пока нет. Добавить их можно под списком моделей" : "Удалённая модель попадёт в корзину Windows";
+    void ShowHint() => ModelHint.Text = !canChangeModels ? "Добавлять и удалять модели можно, когда программа ничем не занята"
+        : ModelList.Children.Count == 0 ? "Своих моделей пока нет" : "Удалённая модель попадёт в корзину Windows";
+
+    void OnAddModel(object sender, RoutedEventArgs e)
+    {
+        AddModelRequested = true;
+        Hide();
+    }
+
+    void OnOpenLog(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (File.Exists(App.LogPath)) Process.Start(new ProcessStartInfo(App.LogPath) { UseShellExecute = true });
+            else LogHint.Text = "Журнал пуст: сбоев не было";
+        }
+        catch (Exception ex)
+        {
+            App.Log(ex);
+            LogHint.Text = $"Не удалось открыть журнал: {App.LogPath}";
+        }
+        LogHint.Visibility = LogHint.Text == "" ? Visibility.Collapsed : Visibility.Visible;
+    }
 
     Grid Row(ModelInfo model)
     {
         var title = new TextBlock { Text = model.Title, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
         ToolTipService.SetToolTip(title, model.File);
-        var delete = new Button { Content = "Удалить" };
+        var delete = new Button { Content = "Удалить", IsEnabled = canChangeModels };
         AutomationProperties.SetName(delete, $"Удалить {model.Title}");
         Grid.SetColumn(delete, 1);
         var row = new Grid { ColumnSpacing = 8, Children = { title, delete } };

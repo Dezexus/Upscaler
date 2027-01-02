@@ -67,6 +67,14 @@ public class QueueItem(int id, string path, string sub, int width, int height) :
         : State == ItemState.Done && Stale ? $"{FilePath}\nГотово, но с тех пор были изменения. «Экспорт» обработает заново, готовый файл останется\nДвойной щелчок откроет готовый результат"
         : State == ItemState.Done ? $"{FilePath}\nДвойной щелчок откроет результат" : FilePath;
 
+    public string RemoveLabel => $"Убрать {Name} из очереди";
+
+    /// Так карточку в очереди называет экранный диктор.
+    public override string ToString() => string.Join(", ", new[] { Name, SizeText, StateText, Error }.Where(s => !string.IsNullOrEmpty(s)));
+
+    /// Файл не прочитался: обрабатывать нечего, в экспорт он не идёт.
+    public bool Broken => Width == 0;
+
     public (int W, int H) Output(string size) => Width == 0 ? (0, 0) : OutputSize.Of(Width, Height, size);
 
     public double Megapixels(string size)
@@ -85,6 +93,16 @@ public class QueueItem(int id, string path, string sub, int width, int height) :
     {
         Stale = value;
         Notify(nameof(Glyph), nameof(StateText), nameof(Tip));
+    }
+
+    /// Можно ли сейчас убрать картинку из очереди: от этого зависит крестик на карточке.
+    public bool CanRemove { get; private set; } = true;
+
+    public void SetCanRemove(bool value)
+    {
+        if (CanRemove == value) return;
+        CanRemove = value;
+        Notify(nameof(CanRemove));
     }
 
     public void SetSize(string size)

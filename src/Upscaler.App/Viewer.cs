@@ -6,10 +6,15 @@ using Microsoft.Graphics.Canvas.UI.Xaml;
 using Microsoft.UI;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Markup;
 using Windows.Foundation;
+using Windows.System;
 using Windows.UI;
+using Windows.UI.ViewManagement;
 
 namespace UpscalerApp;
 
@@ -48,6 +53,17 @@ public class Area(List<Vector2> points, AreaRule rule) : Mark(points)
 public partial class Viewer : UserControl
 {
     readonly CanvasControl canvas = new();
+    static readonly UISettings Ui = new();
+    // Граница «до/после» для клавиатуры и экранного диктора. Её рисует canvas, мышью двигает сам просмотр,
+    // а этот невидимый ползунок лежит поверх кружка: получает фокус и стрелки.
+    readonly Slider handle = new()
+    {
+        Minimum = 0, Maximum = 100, SmallChange = 2, LargeChange = 10, Width = 40, Height = 40, CornerRadius = new CornerRadius(20),
+        IsHitTestVisible = false, IsThumbToolTipEnabled = false, UseSystemFocusVisuals = true, Visibility = Visibility.Collapsed,
+        Template = (ControlTemplate)XamlReader.Load(
+            "<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='Slider'><Border Background='Transparent'/></ControlTemplate>"),
+    };
+    bool movingHandle;  // значение меняет сама программа
     static readonly CanvasTextFormat LabelFormat = new() { FontFamily = "Segoe UI Variable Text", FontSize = 12, WordWrapping = CanvasWordWrapping.NoWrap,
         TrimmingGranularity = CanvasTextTrimmingGranularity.Character, TrimmingSign = CanvasTrimmingSign.Ellipsis };
 
@@ -62,7 +78,7 @@ public partial class Viewer : UserControl
     Patch? beforeDetail, afterDetail;
     IReadOnlyList<Patch> patches = [];
     IReadOnlyList<ModelPane> panes = [];
-    static readonly Color Accent = Color.FromArgb(255, 76, 194, 255);
+    Color Accent => Ui.GetColorValue(ActualTheme == ElementTheme.Light ? UIColorType.AccentDark1 : UIColorType.AccentLight2);
     CompareMode mode;
     float strength = 1;
 
@@ -86,16 +102,37 @@ public partial class Viewer : UserControl
     public event Action<List<Vector2>>? AreaDrawn;
     /// Щёлкнули по картинке инструментом «Область».
     public event Action<Vector2>? PointPicked;
-    /// Ctrl и колесо: кисть крупнее (1) или мельче (-1).
+    /// Alt и колесо: кисть крупнее (1) или мельче (-1).
     public event Action<int>? BrushStep;
     /// В сравнении моделей щёлкнули по окошку: имя файла модели.
     public event Action<string>? PanePicked;
 
     public Viewer()
     {
-        Content = canvas;
-        ActualThemeChanged += (_, _) => ApplyTheme();
-        ApplyTheme();
+        var overlay = new Canvas();
+        overlay.Children.Add(handle);
+        Content = new Grid { Children = { canvas, overlay } };
+        canvas.ClearColor = Colors.Transparent;  // фон - PictureBackground под просмотром: он знает и о контрастных темах
+        ActualThemeChanged += (_, _) => canvas.Invalidate();
+        AutomationProperties.SetName(handle, "Граница между «до» и «после»");
+        handle.ValueChanged += (_, e) =>
+        {
+            if (movingHandle) return;
+            split = e.NewValue / 100;
+            Refresh();
+        };
+        handle.PreviewKeyDown += (_, e) =>
+        {
+            double? value = e.Key switch
+            {
+                VirtualKey.Left => handle.Value - handle.SmallChange, VirtualKey.Right => handle.Value + handle.SmallChange,
+                VirtualKey.Home => 0, VirtualKey.End => 100, _ => null,
+            };
+            if (value is null) return;
+            handle.Value = Math.Clamp(value.Value, 0, 100);
+            e.Handled = true;
+        };
+        KeyDown += OnKey;
         canvas.Draw += (_, e) => Draw(e.DrawingSession);
         SizeChanged += (_, _) => Update();
         PointerWheelChanged += OnWheel;
@@ -118,11 +155,15 @@ public partial class Viewer : UserControl
         Unloaded += (_, _) => canvas.RemoveFromVisualTree();
     }
 
-    /// Фон тот же, что PictureBackground в App.xaml.
-    void ApplyTheme()
+    protected override AutomationPeer OnCreateAutomationPeer() => new ViewerPeer(this);
+
+    /// Без этого просмотра нет в дереве специальных возможностей. Имя и пояснение задаёт окно.
+    sealed partial class ViewerPeer(Viewer owner) : FrameworkElementAutomationPeer(owner)
     {
-        canvas.ClearColor = ActualTheme == ElementTheme.Light ? Color.FromArgb(255, 230, 230, 233) : Color.FromArgb(255, 22, 22, 24);
-        canvas.Invalidate();
+        protected override AutomationControlType GetAutomationControlTypeCore() => AutomationControlType.Image;
+        protected override string GetClassNameCore() => nameof(Viewer);
+        protected override bool IsControlElementCore() => true;
+        protected override bool IsContentElementCore() => true;
     }
 
     public CanvasDevice Device => canvas.Device ?? CanvasDevice.GetSharedDevice();
@@ -240,15 +281,6 @@ public partial class Viewer : UserControl
     public bool CanRedoStroke => undone.Count > 0;
     public bool IsPointerOver => over;
 
-    string hint = "";
-    /// Подсказка в режиме кисти.
-    public void SetHint(string text)
-    {
-        if (hint == text) return;
-        hint = text;
-        canvas.Invalidate();
-    }
-
     public void ClearStrokes()
     {
         DropMarks();
@@ -335,13 +367,26 @@ public partial class Viewer : UserControl
     public void SetScale(double value) { scale = value; Refresh(); }
 
     void Update() { if (fitted) Fit(); else Refresh(); }
-    void Refresh() { canvas.Invalidate(); ViewChanged?.Invoke(); }
+    void Refresh() { SyncHandle(); canvas.Invalidate(); ViewChanged?.Invoke(); }
+
+    void SyncHandle()
+    {
+        bool shown = HasImage && mode == CompareMode.Slider && HasAfter;
+        handle.Visibility = shown ? Visibility.Visible : Visibility.Collapsed;
+        if (!shown) return;
+        Canvas.SetLeft(handle, split * ActualWidth - handle.Width / 2);
+        Canvas.SetTop(handle, (ActualHeight - handle.Height) / 2);
+        movingHandle = true;
+        handle.Value = Math.Round(split * 100);  // целые проценты: так значение читает экранный диктор
+        movingHandle = false;
+    }
 
     // ---------- вид ----------
 
     bool SideBySide => mode == CompareMode.Side && HasAfter;
     /// Сетка: исходник и все модели.
     bool Comparing => mode == CompareMode.Models && panes.Any(p => p.Busy || p.Patches.Count > 0);
+    public bool HasPanes => Comparing;
     int Columns => SideBySide ? 2 : Comparing ? GridColumns : 1;
     int GridColumns => panes.Count < 3 ? panes.Count + 1 : (int)Math.Ceiling(Math.Sqrt(panes.Count + 1));
     int GridRows => (panes.Count + GridColumns) / GridColumns;
@@ -362,6 +407,9 @@ public partial class Viewer : UserControl
     }
 
     public void ShowActualSize() => ZoomTo(scale / Dpi, new Point(PaneWidth / 2, PaneHeight / 2));
+
+    /// Масштаб кнопками и клавишами: середина вида остаётся на месте.
+    public void ZoomBy(double factor) => ZoomTo(zoom * factor, new Point(PaneWidth / 2, PaneHeight / 2));
 
     /// Показывает кусок исходника во всю величину окошка.
     public void ShowRegion(Rect r)
@@ -426,13 +474,30 @@ public partial class Viewer : UserControl
     void OnWheel(object sender, PointerRoutedEventArgs e)
     {
         var p = e.GetCurrentPoint(this);
-        if (mode == CompareMode.Erase && e.KeyModifiers.HasFlag(Windows.System.VirtualKeyModifiers.Control))
+        // Ctrl и колесо - тоже масштаб, как во всех программах; размер кисти - на Alt
+        if (mode == CompareMode.Erase && e.KeyModifiers.HasFlag(VirtualKeyModifiers.Menu))
         {
             BrushStep?.Invoke(Math.Sign(p.Properties.MouseWheelDelta));
             e.Handled = true;
             return;
         }
         ZoomTo(zoom * Math.Pow(1.2, p.Properties.MouseWheelDelta / 120.0), ToPane(p.Position));
+        e.Handled = true;
+    }
+
+    /// Стрелки двигают картинку, когда фокус в просмотре.
+    void OnKey(object sender, KeyRoutedEventArgs e)
+    {
+        var move = e.Key switch
+        {
+            VirtualKey.Left => new Vector2(-1, 0), VirtualKey.Right => new Vector2(1, 0),
+            VirtualKey.Up => new Vector2(0, -1), VirtualKey.Down => new Vector2(0, 1), _ => Vector2.Zero,
+        };
+        if (!HasImage || move == Vector2.Zero) return;
+        center += move * (float)(48 / zoom);
+        fitted = false;
+        ClampCenter();
+        Refresh();
         e.Handled = true;
     }
 
@@ -532,6 +597,7 @@ public partial class Viewer : UserControl
     void Draw(CanvasDrawingSession ds)
     {
         if (before is null) return;
+        LabelFormat.FontSize = 12 * (float)Ui.TextScaleFactor;  // подписи растут вместе с текстом Windows
         double w = ActualWidth, h = ActualHeight;
         if (mode == CompareMode.Models)
         {
@@ -618,25 +684,20 @@ public partial class Viewer : UserControl
             ds.DrawGeometry(line, Color.FromArgb(200, 0, 0, 0), 2);
             ds.DrawGeometry(line, Colors.White, 2, Dashes);  // видно и на светлом, и на тёмном
         }
-        if (areaTool) { if (hint != "") Label(ds, hint, 12, ActualWidth - 24); return; }
+        if (areaTool) return;
         var circle = showBrush ? new Point(ActualWidth / 2, ActualHeight / 2) : hover;
         if (circle is { } h && CanPaint && (!hand || drag == Drag.Paint) && drag != Drag.Pan)
         {
             ds.DrawCircle((float)h.X, (float)h.Y, (float)BrushSize / 2, Color.FromArgb(160, 0, 0, 0), 3);
             ds.DrawCircle((float)h.X, (float)h.Y, (float)BrushSize / 2, Colors.White, 1);
         }
-        if (hint != "") Label(ds, hint, 12, ActualWidth - 24);
     }
 
     void DrawModels(CanvasDrawingSession ds)
     {
         var first = PaneRect(0);
         DrawPane(ds, first, first, before!, []);
-        if (!Comparing)
-        {
-            Label(ds, "Приблизьте важное место, например лицо, и нажмите «Сравнить модели»", 12, ActualWidth - 24);
-            return;
-        }
+        if (!Comparing) return;
         Label(ds, "Исходник", 12, PaneWidth - 24);
         for (int i = 0; i < panes.Count; i++)
         {
@@ -721,11 +782,12 @@ public partial class Viewer : UserControl
     static void Label(CanvasDrawingSession ds, string text, double at, double maxWidth, double top = 12, bool alignRight = false)
     {
         if (maxWidth < 40) return;
-        using var layout = new CanvasTextLayout(ds, text, LabelFormat, (float)maxWidth - 16, 20);
+        float k = LabelFormat.FontSize / 12;
+        using var layout = new CanvasTextLayout(ds, text, LabelFormat, (float)maxWidth - 16, 20 * k);
         var (x, y) = ((float)at, (float)top);
         float w = (float)layout.LayoutBounds.Width + 16;
         if (alignRight) x -= w;
-        ds.FillRoundedRectangle(x, y, w, 24, 5, 5, Color.FromArgb(170, 0, 0, 0));
-        ds.DrawTextLayout(layout, x + 8, y + 3, Colors.White);
+        ds.FillRoundedRectangle(x, y, w, 24 * k, 4, 4, Color.FromArgb(170, 0, 0, 0));
+        ds.DrawTextLayout(layout, x + 8, y + 3 * k, Colors.White);
     }
 }

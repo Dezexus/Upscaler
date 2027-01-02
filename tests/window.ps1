@@ -69,11 +69,11 @@ function Select-Item($id, $text) {
 }
 
 function Get-Center {  # середина просмотра на экране
-    $button = (Get-Control 'ActualButton').Current.BoundingRectangle
-    $queue = (Get-Control 'QueueTitle').Current.BoundingRectangle
-    [int](($queue.Left + $button.Right) / 2); [int](($button.Bottom + $queue.Top) / 2)
+    $view = (Get-Control 'View').Current.BoundingRectangle
+    [int](($view.Left + $view.Right) / 2); [int](($view.Top + $view.Bottom) / 2)
 }
-function Get-Brightness($dx, $dy) {  # точка просмотра относительно середины
+function Test-Scale($text) { (Get-Control 'ScaleText').Current.Name -eq $text }  # «4x» написано и под ползунком, поэтому по имени поля
+function Get-Brightness($dx, $dy) {  # точка просмотра относительно середины; удаляемый объект - в самой середине
     $x, $y = Get-Center
     $r = New-Object UpscalerTest.Native+Rect
     [void][UpscalerTest.Native]::GetWindowRect($app.MainWindowHandle, [ref]$r)
@@ -185,6 +185,9 @@ open(sys.argv[1] + '/broken.jpg', 'wb').write(b'not a picture')
     if ($env:UPSCALER_SHOT) { Save-Screenshot ($env:UPSCALER_SHOT -replace '\.png$', '-start.png') }
     Assert 'без результата переключать вид нельзя' (-not (Test-Enabled 'ModeSide'))
     Assert 'повреждённый файл отмечен ошибкой' (Test-Text 'Ошибка')
+    $card = Find ([Windows.Automation.AutomationElement]::ControlTypeProperty) ([Windows.Automation.ControlType]::ListItem)
+    Assert 'карточка в очереди названа по файлу' ($card.Current.Name -like 'photo.jpg, *')
+    Assert 'повреждённый файл в экспорт не идёт' (Test-Text 'к экспорту 1 · с ошибкой 1')
 
     Invoke-Button 'PreviewButton'
     Wait-For 'превью готово' { (Test-Enabled 'ModeSide') -and (Test-Enabled 'PreviewButton') }
@@ -197,7 +200,8 @@ open(sys.argv[1] + '/broken.jpg', 'wb').write(b'not a picture')
     Wait-For 'обычный просмотр вернулся' { Get-Control 'ModeSlider' } 5
 
     Invoke-Button 'StartButton'
-    Wait-For 'обработка закончена' { Test-Text 'Готово: 1 из 2, с ошибкой: 1' }
+    Wait-For 'обработка закончена' { Test-Text 'Готово: photo.jpg. Пропущено нечитаемых файлов: 1' }
+    Wait-For 'экспортировать больше нечего' { (Test-Text 'к экспорту 0 · с ошибкой 1') -and -not (Test-Enabled 'StartButton') } 5
     $picture = Get-Picture 'photo_2x.jpg'
     Assert 'файл 2x верного размера, камера сохранена' ($picture.Size -eq '320x240' -and $picture.Camera)
 
@@ -214,7 +218,7 @@ open(sys.argv[1] + '/broken.jpg', 'wb').write(b'not a picture')
     Select-Item 'MetaBox' 'Убирать всё'
     Assert 'пример имени верный' (Test-Text 'Пример: фото_4x_Фото.jpg')
     if ($env:UPSCALER_SHOT) { Save-Screenshot ($env:UPSCALER_SHOT -replace '\.png$', '-export.png') }
-    Invoke-Button 'ExportNowButton'
+    Invoke-Button 'StartButton'
     Wait-For 'повторная обработка закончена' { Test-Path "$dir\in\photo_4x_Фото.jpg" }
     Wait-For 'окно снова свободно' { Test-Enabled 'PreviewButton' }
     $picture = Get-Picture 'photo_4x_Фото.jpg'
@@ -222,7 +226,7 @@ open(sys.argv[1] + '/broken.jpg', 'wb').write(b'not a picture')
 
     Assert 'поля показывают размер результата' (Test-Size 640 480)
     Set-Scale 1.5
-    Wait-For 'ползунок меняет поля' { (Test-Size 240 180) -and (Test-Text '1,5x') } 5
+    Wait-For 'ползунок меняет поля' { (Test-Size 240 180) -and (Test-Scale '1,5x') } 5
     foreach ($try in @('WidthBox', '333', 333, 250), @('HeightBox', '301', 401, 301), @('WidthBox', '9999', 640, 480), @('WidthBox', '5', 160, 120)) {
         $box = Get-Side $try[0]
         $box.SetFocus()
@@ -234,7 +238,7 @@ open(sys.argv[1] + '/broken.jpg', 'wb').write(b'not a picture')
     Start-Sleep -Milliseconds 500
     if ($env:UPSCALER_SHOT) { Save-Screenshot ($env:UPSCALER_SHOT -replace '\.png$', '-factor.png') }
     Set-Scale 4
-    Wait-For 'снова 4x' { (Test-Size 640 480) -and (Test-Text '4x') } 5
+    Wait-For 'снова 4x' { (Test-Size 640 480) -and (Test-Scale '4x') } 5
 
     Open-Block 'EraseExpander'
     Wait-For 'блок удаления раскрыт' { Get-Control 'UndoButton' } 5
@@ -262,8 +266,11 @@ open(sys.argv[1] + '/broken.jpg', 'wb').write(b'not a picture')
     Switch-Effect 'EraseSwitch'
     Start-Sleep -Milliseconds 300
     Assert 'с мазками удаление не выключается' (Test-Enabled 'ApplyEraseButton')
+    Set-Scale 3  # иначе экспортировать нечего: картинка готова, а повреждённый файл в экспорт не идёт
+    Wait-For 'с другим размером есть что экспортировать' { Test-Enabled 'StartButton' } 5
     Invoke-Button 'StartButton'
     Assert 'неудалённые мазки не теряются' (Test-Enabled 'ApplyEraseButton')
+    Set-Scale 4
     Invoke-Button 'UndoButton'
     Wait-For 'мазок отменён' { -not (Test-Enabled 'ApplyEraseButton') -and -not (Test-Enabled 'UndoButton') } 5
     Invoke-Button 'RedoButton'
@@ -272,37 +279,37 @@ open(sys.argv[1] + '/broken.jpg', 'wb').write(b'not a picture')
     Wait-For 'объект удалён' { (Test-Enabled 'UndoButton') -and -not (Test-Enabled 'ApplyEraseButton') }
     Assert 'картинка ждёт новой обработки' (Test-Text 'Картинка изменена')
     Start-Sleep -Milliseconds 500
-    Assert 'объекта в просмотре нет, остальное на месте' ((Get-Brightness 0 -9) -lt 90 -and (Get-Brightness 0 -100) -gt 110)
+    Assert 'объекта в просмотре нет, остальное на месте' ((Get-Brightness 0 0) -lt 90 -and (Get-Brightness 0 -100) -gt 110)
     Invoke-Button 'UndoButton'
     Wait-For 'удаление отменено, результат снова верен' { (Test-Text 'Готово') -and -not (Test-Enabled 'UndoButton') } 5
     Start-Sleep -Milliseconds 500
-    Assert 'объект в просмотре вернулся' ((Get-Brightness 0 -9) -gt 200)
+    Assert 'объект в просмотре вернулся' ((Get-Brightness 0 0) -gt 200)
     Select-Option 'AreaTool'
     Wait-For 'настройки области видны' { Get-Control 'ToleranceSlider' } 5
     Invoke-Outline 50
     Wait-For 'область обведена' { Test-Enabled 'ApplyEraseButton' } 5
     Start-Sleep -Milliseconds 700
-    $mark = Get-Brightness 0 -9
-    Assert 'белый объект в области выделен, фон рядом нет' ($mark -gt 100 -and $mark -lt 200 -and (Get-Brightness 0 -35) -lt 60)
+    $mark = Get-Brightness 0 0
+    Assert 'белый объект в области выделен, фон рядом нет' ($mark -gt 100 -and $mark -lt 200 -and (Get-Brightness 0 -26) -lt 60)
     if ($env:UPSCALER_SHOT) { Save-Screenshot ($env:UPSCALER_SHOT -replace '\.png$', '-area.png') }
     Select-Option 'AreaOwn'
     Select-Option 'AreaBlack'
     Start-Sleep -Milliseconds 700
-    Assert 'с другим цветом выделение другое' ((Get-Brightness 0 -9) -gt 200)
+    Assert 'с другим цветом выделение другое' ((Get-Brightness 0 0) -gt 200)
     Select-Option 'AreaWhite'
     Start-Sleep -Milliseconds 700
     Invoke-Button 'ApplyEraseButton'
-    Wait-For 'выделенное по цвету удалено' { (Test-Enabled 'UndoButton') -and -not (Test-Enabled 'ApplyEraseButton') -and (Get-Brightness 0 -9) -lt 90 }
+    Wait-For 'выделенное по цвету удалено' { (Test-Enabled 'UndoButton') -and -not (Test-Enabled 'ApplyEraseButton') -and (Get-Brightness 0 0) -lt 90 }
     Invoke-Button 'UndoButton'
     Start-Sleep -Milliseconds 700
     Select-Option 'BrushTool'
     Invoke-Button 'RedoButton'
     Start-Sleep -Milliseconds 500
-    Assert 'удаление возвращено' ((Get-Brightness 0 -9) -lt 90)
+    Assert 'удаление возвращено' ((Get-Brightness 0 0) -lt 90)
     if ([UpscalerTest.Touch]::Space($app.MainWindowHandle, $true)) {
         try { Invoke-Stroke 100 } finally { [void][UpscalerTest.Touch]::Space($app.MainWindowHandle, $false) }
         Start-Sleep -Milliseconds 300
-        Assert 'с пробелом картинка двигается, а не закрашивается' (-not (Test-Enabled 'ApplyEraseButton') -and (Get-Brightness -110 -9) -gt 200)
+        Assert 'с пробелом картинка двигается, а не закрашивается' (-not (Test-Enabled 'ApplyEraseButton') -and (Get-Brightness -110 0) -gt 200)
         Invoke-Stroke
         Wait-For 'без пробела кисть снова рисует' { Test-Enabled 'ApplyEraseButton' } 5
         if ($env:UPSCALER_SHOT) { Save-Screenshot ($env:UPSCALER_SHOT -replace '\.png$', '-paint.png') }
@@ -312,6 +319,10 @@ open(sys.argv[1] + '/broken.jpg', 'wb').write(b'not a picture')
     if ($env:UPSCALER_SHOT) { Save-Screenshot $env:UPSCALER_SHOT }
     Select-Option 'ViewTool'
     Wait-For 'кисть выключена, оба блока раскрыты' { -not (Get-Control 'BrushSlider') -and (Get-Control 'UndoButton') -and (Get-Control 'StrengthSlider') } 5
+    Invoke-Button 'RemoveButton'
+    Wait-For 'убранную картинку с правкой можно вернуть' { (Test-Text 'Вернуть в очередь') -and (Test-Text 'Очередь: 1') } 5
+    (Find ([Windows.Automation.AutomationElement]::NameProperty) 'Вернуть в очередь').GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    Wait-For 'картинка вернулась вместе с правкой' { (Test-Text 'Очередь: 2') -and (Test-Enabled 'UndoButton') } 5
     Invoke-Button 'StartButton'
     Wait-For 'картинка без объекта обработана' { Test-Path "$dir\in\photo_4x_Фото_2.jpg" }
     Wait-For 'окно освободилось' { Test-Enabled 'PreviewButton' }
