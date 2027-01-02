@@ -35,7 +35,6 @@ public sealed partial class MainWindow : Window
     bool initialized;            // до этого момента события переключателей - не от пользователя
     bool running, previewing, addingModel;
     bool comparing;              // в просмотре сетка моделей вместо обычного вида
-    bool reopenUpscale;          // «Увеличение» свернули, чтобы освободить место кисти
     bool erasing;                // в просмотре кисть для удаления объектов
     (string Key, Area Area, AreaRule Rule, string File)? areaRequest;  // область, которую сейчас выделяют
     string ownColor = "255,255,255";  // цвет, взятый с картинки
@@ -162,8 +161,6 @@ public sealed partial class MainWindow : Window
 
     void ApplySettings()
     {
-        (settings.Size switch { "1x" => Scale1, "2x" => Scale2, "4x" => Scale4, _ => ScaleExact }).IsChecked = true;
-        CustomBox.Value = settings.CustomSide;
         StrengthSlider.Value = settings.Strength;
         UpscaleSwitch.IsOn = UpscaleExpander.IsExpanded = settings.Upscale;
         NamingBox.SelectedIndex = Math.Max(0, Array.IndexOf(Namings, settings.Naming));
@@ -186,8 +183,7 @@ public sealed partial class MainWindow : Window
         {
             settings.Upscale = UpscaleSwitch.IsOn;
             if (comparing) SetView();
-            if (erasing) reopenUpscale = settings.Upscale;  // блок раскроется, когда закончат с кистью
-            else UpscaleExpander.IsExpanded = settings.Upscale;
+            UpscaleExpander.IsExpanded = settings.Upscale;
             ReadOptions();
             settings.Save();
             return;
@@ -197,7 +193,11 @@ public sealed partial class MainWindow : Window
             EraseSwitch.IsOn = true;
             return;
         }
-        if (!EraseSwitch.IsOn) EraseExpander.IsExpanded = false;
+        if (!EraseSwitch.IsOn)
+        {
+            if (erasing) SetView();
+            EraseExpander.IsExpanded = false;
+        }
         foreach (var item in items)
         {
             item.UseEdits = EraseSwitch.IsOn;
@@ -262,7 +262,7 @@ public sealed partial class MainWindow : Window
         QualityPanel.Visibility = settings.Format == "png" ? Visibility.Collapsed : Visibility.Visible;
         QualityText.Text = $"{settings.Quality}";
         SuffixBox.Visibility = settings.Naming == "custom" ? Visibility.Visible : Visibility.Collapsed;
-        var suffix = settings.Suffix.Replace("{size}", OutSize).Replace("{model}", AsIs || model is null ? "" : ModelTitle(model));
+        var suffix = settings.Suffix.Replace("{size}", OutputSize.Short(OutSize)).Replace("{model}", AsIs || model is null ? "" : ModelTitle(model));
         NameExample.Text = "Пример: фото" + (AsIs ? suffix.TrimEnd('_', '-', ' ') : suffix) + "." + settings.Format;
         ExportText.Text = settings.Format.ToUpperInvariant() + (settings.Format == "png" ? "" : $", качество {settings.Quality}")
             + (settings.ToFolder && settings.Folder is { } folder ? $" · в папку «{Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))}»" : " · рядом с исходником");
@@ -272,36 +272,10 @@ public sealed partial class MainWindow : Window
     /// Переносит положение переключателей в настройки.
     void ReadOptions()
     {
-        settings.Size = Scale1.IsChecked == true ? "1x" : Scale2.IsChecked == true ? "2x" : Scale4.IsChecked == true ? "4x"
-            : settings.Exact == CustomKey ? $"{settings.CustomSide}px" : settings.Exact;
         settings.Format = FormatJpg.IsChecked == true ? "jpg" : FormatWebp.IsChecked == true ? "webp" : "png";
         settings.ToFolder = SaveFolder.IsChecked == true;
         foreach (var item in items) item.SetSize(OutSize);
         SelectModel(settings.Model);
-    }
-
-    const string CustomKey = "custom";
-
-    void ShowPresets(JsonElement list)
-    {
-        if (ExactBox.Items.Count > 0) return;
-        OutputSize.Presets = list.EnumerateArray().Select(p => new SizePreset(p.GetProperty("key").GetString()!, p.GetProperty("title").GetString()!,
-            p.GetProperty("long").GetInt32(), p.GetProperty("short") is { ValueKind: JsonValueKind.Number } s ? s.GetInt32() : null)).ToList();
-        foreach (var p in OutputSize.Presets.Append(new(CustomKey, "Своё число пикселей", 0, null)))
-        {
-            var item = new ComboBoxItem { Content = p.Title, Tag = p.Key };
-            ExactBox.Items.Add(item);
-            if (p.Key == settings.Exact) ExactBox.SelectedItem = item;
-        }
-        ExactBox.SelectedItem ??= ExactBox.Items[0];
-    }
-
-    void OnExactChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (ExactBox.SelectedItem is not ComboBoxItem { Tag: string key }) return;
-        settings.Exact = key;
-        ReadOptions();
-        settings.Save();
     }
 
     /// На диск не пишет: во время перетаскивания событий много, а настройки сохранятся при закрытии.
@@ -326,13 +300,49 @@ public sealed partial class MainWindow : Window
         (settings.OpenWhenDone, settings.ShutDownWhenDone) = (DoneBox.SelectedIndex == 1, DoneBox.SelectedIndex == 2);
     }
 
-    void OnCustomSideChanged(NumberBox sender, NumberBoxValueChangedEventArgs e)
+    bool showingSize;  // ползунок и поля меняет сама программа
+
+    /// Размер - это множитель, он один на всю очередь. Поля показывают и меняют его через размер открытой картинки.
+    void SetFactor(double factor)
     {
-        if (!initialized) return;
-        if (double.IsNaN(e.NewValue)) { sender.Value = settings.CustomSide; return; }  // поле очистили
-        settings.CustomSide = (int)Math.Round(e.NewValue);
+        settings.Size = OutputSize.Of(Math.Clamp(factor, 1, OutputSize.Max));
         ReadOptions();
+    }
+
+    /// На диск не пишет, как и сила обработки.
+    void OnScaleChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
+    {
+        if (initialized && !showingSize) SetFactor(Math.Round(e.NewValue, 2));
+    }
+
+    void OnSideChanged(NumberBox sender, NumberBoxValueChangedEventArgs e)
+    {
+        if (!initialized || showingSize || Selected is not { Width: > 0 } item) return;
+        if (double.IsNaN(e.NewValue)) { ShowSize(); return; }  // поле очистили
+        SetFactor(Math.Round(e.NewValue) / (sender == WidthBox ? item.Width : item.Height));
         settings.Save();
+    }
+
+    void ShowSize()
+    {
+        showingSize = true;
+        double factor = OutputSize.Factor(settings.Size);
+        ScaleText.Text = SizeTitle(settings.Size);
+        if (Math.Abs(ScaleSlider.Value - factor) > 0.005) ScaleSlider.Value = factor;
+        var item = Selected is { Width: > 0 } selected ? selected : null;
+        var (w, h) = item?.Output(settings.Size) ?? (0, 0);
+        Show(WidthBox, item?.Width ?? 0, w);
+        Show(HeightBox, item?.Height ?? 0, h);
+        showingSize = false;
+
+        void Show(NumberBox box, int source, int value)
+        {
+            box.IsEnabled = ScaleSlider.IsEnabled && source > 0;
+            if (source == 0) { box.Value = double.NaN; return; }
+            double most = source * OutputSize.Max;
+            if (box.Minimum != source || box.Maximum != most) (box.Minimum, box.Maximum, box.Minimum) = (0, most, source);
+            box.Value = value;
+        }
     }
 
     // ---------- модели ----------
@@ -364,7 +374,7 @@ public sealed partial class MainWindow : Window
         if (added is not null && models.Find(m => m.File == added) is { } own && own.Scale < NeedsScale)
         {
             settings.Model = added;
-            Scale2.IsChecked = true;  // модель 2x не умеет 4x; переключение само её выберет
+            SetFactor(2);  // модель 2x не умеет 4x; переключение само её выберет
             return;
         }
         SelectModel(added ?? settings.Model);
@@ -457,9 +467,11 @@ public sealed partial class MainWindow : Window
         static Visibility When(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
         ModeHost.Visibility = When(!compare);
         EndCompareButton.Visibility = When(compare);
-        EraseExpander.IsExpanded = erase;
-        if (erase) (reopenUpscale, UpscaleExpander.IsExpanded) = (UpscaleExpander.IsExpanded, false);
-        else if (reopenUpscale) (reopenUpscale, UpscaleExpander.IsExpanded) = (false, true);
+        if (!erase)
+        {
+            View.ClearStrokes();  // отменённые мазки вернуть уже нельзя: в обычном просмотре их не видно
+            ViewTool.IsChecked = true;
+        }
         ShowPatches();
     }
 
@@ -790,7 +802,7 @@ public sealed partial class MainWindow : Window
         var probes = ready ? [] : Of(model);
         // 100 % считается от того, что показано: прежний результат мог быть другого размера
         var shownSize = !comparing && probes.Count == 0 && item?.ResultOptions is { } old ? old.Size : OutSize;
-        if (item is { Width: > 0 }) View.SetScale(OutputSize.Factor(item.Width, item.Height, shownSize));
+        if (item is { Width: > 0 }) View.SetScale(OutputSize.Factor(shownSize));
         View.SetPatches(probes);
         View.SetPanes(item is null ? [] : models.Where(m => m.Scale >= NeedsScale).Select(m => new ModelPane(m.File, m.Title, Of(m.File),
             preview is { } p && p.Item == item && (p.Model == m.File || previewQueue.Contains(m.File)), m.File == model)).ToList());
@@ -816,7 +828,7 @@ public sealed partial class MainWindow : Window
         ModeSlider.IsEnabled = ModeSide.IsEnabled = ModeResult.IsEnabled = result != "" && !erasing;
     }
 
-    static string SizeTitle(string size) => size.Replace("px", " px");
+    static string SizeTitle(string size) => OutputSize.Short(size).Replace('.', ',');
 
     void UpdateZoom() => ZoomText.Text = View.HasImage ? $"{View.Percent:0} %" : "";
     void OnFit(object sender, RoutedEventArgs e) => View.Fit();
@@ -903,41 +915,6 @@ public sealed partial class MainWindow : Window
 
     static object EditsOf(QueueItem item) => item.Applied.Select(e => new { file = e.File, x = (int)e.Region.X, y = (int)e.Region.Y }).ToList();
 
-    /// Раскрытый блок «Удаление объектов» включает кисть, свёрнутый - выключает.
-    void OnEraseExpanding(Expander sender, ExpanderExpandingEventArgs e)
-    {
-        if (!initialized || erasing) return;
-        AppMessage.IsOpen = false;  // иначе закрылось бы при первом мазке и картинка сдвинулась бы под кистью
-        if (comparing && previewing && !stopping) OnStop(this, new());
-        SetView(erase: true);
-        UpdateUi();
-        View.Focus(FocusState.Programmatic);
-    }
-
-    void OnEraseCollapsed(Expander sender, ExpanderCollapsedEventArgs e)
-    {
-        if (!erasing) return;
-        if (erasure is not null || HasUnusedStrokes())
-        {
-            DispatcherQueue.TryEnqueue(() => EraseExpander.IsExpanded = erasing);  // внутри события блок менять нельзя
-            return;
-        }
-        SetView();
-        UpdateUi();
-    }
-
-    void OnUpscaleExpanding(Expander sender, ExpanderExpandingEventArgs e)
-    {
-        if (!initialized || !erasing) return;
-        if (erasure is not null || HasUnusedStrokes())
-        {
-            DispatcherQueue.TryEnqueue(() => UpscaleExpander.IsExpanded = !erasing);
-            return;
-        }
-        SetView();
-        UpdateUi();
-    }
-
     /// Закрасили, но не удалили: молча терять мазки нельзя.
     bool HasUnusedStrokes()
     {
@@ -976,7 +953,7 @@ public sealed partial class MainWindow : Window
             case VirtualKey.Escape:
                 if (erasure is not null) break;
                 AppMessage.IsOpen = false;
-                if (View.Strokes.Count > 0) View.ClearStrokes(); else EraseExpander.IsExpanded = false;
+                if (View.Strokes.Count > 0) View.ClearStrokes(); else ViewTool.IsChecked = true;
                 break;
             case openBracket: StepBrush(-1); break;
             case closeBracket: StepBrush(1); break;
@@ -987,13 +964,29 @@ public sealed partial class MainWindow : Window
 
     // ---------- область и цвет ----------
 
+    /// Кисть и область включают режим удаления, «Просмотр» возвращает обычный. Раскрыты ли блоки, на это не влияет.
     void OnEraseTool(object sender, RoutedEventArgs e)
     {
         if (!initialized) return;
-        View.AreaTool = AreaTool.IsChecked == true;
-        BrushOptions.Visibility = View.AreaTool ? Visibility.Collapsed : Visibility.Visible;
-        AreaOptions.Visibility = View.AreaTool ? Visibility.Visible : Visibility.Collapsed;
+        bool erase = !ReferenceEquals(sender, ViewTool);
+        if (!erase && erasing && HasUnusedStrokes())
+        {
+            DispatcherQueue.TryEnqueue(() => (View.AreaTool ? AreaTool : BrushTool).IsChecked = true);  // внутри события выбор менять нельзя
+            return;
+        }
+        if (erase) View.AreaTool = ReferenceEquals(sender, AreaTool);
+        if (erase && !erasing)
+        {
+            AppMessage.IsOpen = false;  // иначе закрылось бы при первом мазке и картинка сдвинулась бы под кистью
+            if (comparing && previewing && !stopping) OnStop(this, new());
+        }
+        if (erase != erasing) SetView(erase: erase);
+        static Visibility When(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
+        BrushOptions.Visibility = When(erase && !View.AreaTool);
+        AreaOptions.Visibility = When(erase && View.AreaTool);
+        ApplyEraseButton.Visibility = When(erase);
         UpdateUi();
+        if (erase) View.Focus(FocusState.Programmatic);
     }
 
     AreaRule CurrentRule => AreaAll.IsChecked == true ? new(null, 0, 0)
@@ -1204,8 +1197,8 @@ public sealed partial class MainWindow : Window
         {
             var max = big.MaxBy(i => i.Megapixels(OutSize))!;
             var (w, h) = max.Output(OutSize);
-            var text = $"Больше {BigMegapixels:0} Мп получится картинок: {big.Count}. Самая большая — {max.Name}: " +
-                       $"{w}×{h}, {max.Megapixels(OutSize):0} Мп.\n\n" +
+            var text = $"Очень больших картинок: {big.Count}. Самая большая — {max.Name}: " +
+                       $"{w}×{h} пикселей.\n\n" +
                        "Обработка займёт много времени и памяти, а файлы будут большими.";
             if (!await Ask("Результат будет очень большим", text, "Всё равно начать", "Отмена")) return;
         }
@@ -1282,7 +1275,7 @@ public sealed partial class MainWindow : Window
         switch (Text("event"))
         {
             case "ready":
-                await OnReady(m.GetProperty("cuda").GetBoolean(), m.GetProperty("gpu").GetString());
+                await OnReady(m.GetProperty("cuda").GetBoolean());
                 break;
             case "fatal":
                 Fail(Text("message"));
@@ -1290,7 +1283,6 @@ public sealed partial class MainWindow : Window
             case "models":
                 var added = m.GetProperty("added").GetString();
                 if (addingModel) { addingModel = false; ShowReady(); }
-                ShowPresets(m.GetProperty("presets"));
                 ShowModels(m.GetProperty("items"), added);
                 break;
             case "model_error":
@@ -1484,7 +1476,7 @@ public sealed partial class MainWindow : Window
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
 
-    async Task OnReady(bool cuda, string? gpu)
+    async Task OnReady(bool cuda)
     {
         backendReady = true;
         if (cuda) device = "cuda";
@@ -1492,7 +1484,6 @@ public sealed partial class MainWindow : Window
                      "Программа не нашла видеокарту NVIDIA. Обновите драйвер и перезапустите программу.\n\n" +
                      "Можно продолжить на процессоре, но это очень медленно: одна картинка может занять десятки минут.",
                      "Работать на процессоре", "Не сейчас")) device = "cpu";
-        gpuName = gpu;
         ShowReady();
         UpdateAreas();
         if (running) ResumeBatch();
@@ -1500,11 +1491,10 @@ public sealed partial class MainWindow : Window
         UpdateUi();
     }
 
-    string? gpuName;
 
     void ShowReady() => StatusText.Text = device switch
     {
-        "cuda" => gpuName,
+        "cuda" => "",
         "cpu" => "Медленный режим: процессор",
         _ => "Видеокарта недоступна",
     };
@@ -1536,19 +1526,18 @@ public sealed partial class MainWindow : Window
         QueueTitle.Text = $"Очередь: {items.Count}";
         var options = CurrentOptions;
         foreach (var i in items) i.SetStale(i.State == ItemState.Done && !IsReady(i, options));
-        ViewInfo.Text = item?.Name ?? "";
         ItemError.IsOpen = item?.Error is not null;
         ItemError.Message = item is null ? "" : $"{item.Name}: {item.Error}";
 
         foreach (var c in UpscalePanel.Children.OfType<Border>().Select(b => b.Child).OfType<Grid>()
                      .SelectMany(g => g.Children).OfType<Control>()) c.IsEnabled = !busy;
         foreach (var card in ModelPanel.Children.OfType<RadioButton>()) card.IsEnabled = !busy && ((ModelInfo)card.Tag).Scale >= NeedsScale;
-        bool exact = ScaleExact.IsChecked == true;
-        ExactBox.IsEnabled = CustomBox.IsEnabled = StrengthSlider.IsEnabled = !busy;
+        ScaleSlider.IsEnabled = StrengthSlider.IsEnabled = !busy;
+        ShowSize();
         DoneBox.SelectedIndex = settings.ShutDownWhenDone ? 2 : settings.OpenWhenDone ? 1 : 0;
-        SizeHint.Visibility = Scale1.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        SizeHint.Visibility = settings.Size == "1x" ? Visibility.Visible : Visibility.Collapsed;
         SidePanel.Padding = new Thickness(16, any ? 46 : 8, 16, 16);  // вровень с верхом просмотра
-        PreviewButton.Visibility = ResultText.Visibility = any ? Visibility.Visible : Visibility.Collapsed;
+        PreviewButton.Visibility = any ? Visibility.Visible : Visibility.Collapsed;
         UpscaleSwitch.IsEnabled = !busy;
         UpscaleSummary.Text = AsIs ? "Выключено" : SizeTitle(settings.Size) + (model is null ? "" : $" · {ModelTitle(model)}");
         EraseSwitch.IsEnabled = !busy;
@@ -1556,8 +1545,6 @@ public sealed partial class MainWindow : Window
         EraseSummary.Text = (edits > 0 ? $"Удалений: {edits}" : EraseSwitch.IsOn ? "Кистью или по цвету" : "Выключено")
             + (edits > 0 && !EraseSwitch.IsOn ? ", выключены" : "");
         ShowExport();
-        ExactBox.Visibility = exact ? Visibility.Visible : Visibility.Collapsed;
-        CustomBox.Visibility = exact && settings.Exact == CustomKey ? Visibility.Visible : Visibility.Collapsed;
         AddModelButton.IsEnabled = !busy && device != "";
         FolderButton.IsEnabled = SettingsButton.IsEnabled = !busy;
         FolderButton.Visibility = settings.ToFolder ? Visibility.Visible : Visibility.Collapsed;
@@ -1565,17 +1552,10 @@ public sealed partial class MainWindow : Window
         ToolTipService.SetToolTip(FolderButton, settings.Folder);
 
         var s = OutSize;
-        ResultText.Text = "";
-        if (item is { Width: > 0 })
-        {
-            var (w, h) = item.Output(s);
-            bool capped = exact && OutputSize.Factor(item.Width, item.Height, s) == OutputSize.Max;
-            ResultText.Text = $"Получится {w}×{h}, {item.Megapixels(s):0.#} Мп" + (capped ? "\nБольше 4x не увеличивается" : "");
-        }
-        TotalText.Text = !any ? "" : $"К экспорту: {pending.Count}, всего {pending.Sum(i => i.Megapixels(s)):0.#} Мп";
+        TotalText.Text = !any ? "" : $"К экспорту: {pending.Count}";
         int big = pending.Count(i => i.Megapixels(s) > BigMegapixels);
         BigWarning.Visibility = big > 0 ? Visibility.Visible : Visibility.Collapsed;
-        BigWarning.Text = $"Больше {BigMegapixels:0} Мп: {big}. Это долго и займёт много места";
+        BigWarning.Text = $"Очень больших картинок: {big}. Это долго и займёт много места";
 
         ProgressPanel.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
         StartButton.IsEnabled = !busy && (AsIs || device != "" && model is not null) && pending.Count > 0;
@@ -1592,7 +1572,7 @@ public sealed partial class MainWindow : Window
         RedoButton.IsEnabled = !busy && EraseSwitch.IsOn && (View.CanRedoStroke || item?.Undone.Count > 0);
         bool empty = strokes > 0 && View.Strokes.All(s => s is Area { Mask: null } a && a.Shown == a.Rule);
         ApplyEraseButton.IsEnabled = View.CanPaint && strokes > 0 && !empty;
-        BrushTool.IsEnabled = AreaTool.IsEnabled = AreaAll.IsEnabled = AreaWhite.IsEnabled = AreaBlack.IsEnabled = AreaOwn.IsEnabled =
+        ViewTool.IsEnabled = BrushTool.IsEnabled = AreaTool.IsEnabled = AreaAll.IsEnabled = AreaWhite.IsEnabled = AreaBlack.IsEnabled = AreaOwn.IsEnabled =
             ToleranceSlider.IsEnabled = GrowSlider.IsEnabled = BrushSlider.IsEnabled = erasure is null && EraseSwitch.IsOn;
         EraseRing.Visibility = erasure is not null ? Visibility.Visible : Visibility.Collapsed;
         ApplyEraseText.Text = erasure is not null ? "Удаляю…" : "Удалить выделенное";

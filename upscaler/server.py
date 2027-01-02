@@ -72,8 +72,7 @@ def pick(cmd):
 
 
 def send_models(added=None):
-    send("models", items=core.list_models(), added=added,
-         presets=[{"key": k, "title": t, "long": long, "short": short} for k, (t, long, short, _) in core.PRESETS.items()])
+    send("models", items=core.list_models(), added=added)
 
 
 def run_add_model(cmd):

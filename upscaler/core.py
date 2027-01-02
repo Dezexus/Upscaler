@@ -41,18 +41,10 @@ SUFFIX = "_{size}"  # окончание имени результата; мож
 META = ("all", "no_gps", "none")  # данные о съёмке: все, без места, никаких
 MAX_SIDE = {"jpg": 65500, "webp": 16383}
 
-# Размер результата задаётся строкой: "1x", "2x", "4x", имя из этого списка или "5000px" (длинная сторона).
-# Картинка вписывается в размер с сохранением пропорций. Больше MAX_SCALE раз не увеличивается.
+# Размер результата задаётся множителем: "1x" (улучшить без увеличения), "2x", "1.5x" - до MAX_SCALE.
+# Знаков после точки до шести: так получается точная ширина или высота, введённая в окне.
 MAX_SCALE = 4
 AS_IS = "edit"  # вместо размера: сохранить без нейросети, только с правками и в нужном формате
-PRESETS = {  # название, длинная сторона, короткая (None - любая), DPI
-    "2K": ("2K — 2560 px", 2560, None, None),
-    "4K": ("4K — 3840 px", 3840, None, None),
-    "8K": ("8K — 7680 px", 7680, None, None),
-    "10x15": ("Фото 10×15 см, 300 dpi", 1772, 1181, 300),
-    "A4": ("Лист A4, 300 dpi", 3508, 2480, 300),
-    "A3": ("Лист A3, 300 dpi", 4961, 3508, 300),
-}
 
 TILE = 384  # на 12 ГБ быстрее всего: при 512 память почти кончается и скорость падает вдвое
 MIN_TILE = 64
@@ -199,18 +191,10 @@ def output_factor(w, h, size):
     """Во сколько раз изменится картинка. Окно считает так же: OutputSize.cs."""
     if size == AS_IS:
         return 1
-    if size in ("1x", "2x", "4x"):
-        return int(size[0])
-    if size in PRESETS:
-        _, long, short, _ = PRESETS[size]
-    elif m := re.fullmatch(r"([1-9]\d{1,4})px", size):
-        long, short = int(m[1]), None
-    else:
-        raise UpscaleError(f"Неизвестный размер: {size}")
-    k = long / max(w, h)
-    if short:
-        k = min(k, short / min(w, h))
-    return min(k, MAX_SCALE)
+    m = re.fullmatch(r"(\d(?:\.\d{1,6})?)x", size)
+    if not m or not 1 <= float(m[1]) <= MAX_SCALE:
+        raise UpscaleError(f"Неизвестный размер: {size}. Нужен множитель от 1x до {MAX_SCALE}x")
+    return float(m[1])
 
 
 def output_size(w, h, size):
@@ -321,11 +305,9 @@ def _read_exif(im, path, gps):
         return None
 
 
-def _exif_bytes(exif, size, dpi):
-    """EXIF для результата: с новыми размерами и, если задано, плотностью печати."""
+def _exif_bytes(exif, size):
+    """EXIF для результата: с новыми размерами."""
     exif.get_ifd(EXIF_IFD).update({0xA002: size[0], 0xA003: size[1]})
-    if dpi:
-        exif[282], exif[283], exif[296] = float(dpi), float(dpi), 2
     data = exif.tobytes()
     if len(data) > 65000:  # больше в JPEG не помещается
         log.warning("EXIF слишком большой, не перенесён")
@@ -578,7 +560,7 @@ def upscale_picture(pic, upscaler, factor, cancel=None, progress=None):
 
 # ---------- сохранение ----------
 
-def save_image(im, icc, folder, stem, fmt, dpi=None, exif=None, quality=QUALITY):
+def save_image(im, icc, folder, stem, fmt, exif=None, quality=QUALITY):
     """Пишет во временный файл и переименовывает в свободное имя. Ничего не перезаписывает."""
     if fmt == "jpg" and "A" in im.getbands():
         base = Image.new("RGBA", im.size, "white")
@@ -604,9 +586,7 @@ def save_image(im, icc, folder, stem, fmt, dpi=None, exif=None, quality=QUALITY)
     if icc:
         options["icc_profile"] = icc
 
-    if dpi:  # чтобы при печати получился нужный размер в сантиметрах
-        options["dpi"] = (dpi, dpi)
-    if exif is not None and (data := _exif_bytes(exif, im.size, dpi)):
+    if exif is not None and (data := _exif_bytes(exif, im.size)):
         options["exif"] = data
 
     folder = Path(folder)
@@ -628,6 +608,8 @@ def save_image(im, icc, folder, stem, fmt, dpi=None, exif=None, quality=QUALITY)
 def name_suffix(template, size, model):
     """Окончание имени файла: без знаков, которые Windows в именах не допускает."""
     title = "" if size == AS_IS else KNOWN_MODELS.get(model, Path(model).stem)
+    if size != AS_IS:
+        size = f"{float(size[:-1]):.2f}".rstrip("0").rstrip(".") + "x"
     text = template.replace("{size}", size).replace("{model}", title)
     if size == AS_IS:  # без названия модели в конце остался бы разделитель
         text = text.rstrip("_- ")
@@ -658,13 +640,11 @@ def process_file(path, upscaler, model, size, fmt, out_dir=None, cancel=None, pr
         im = upscale_picture(pic, upscaler, factor, cancel, progress)
     if cancel is not None and cancel.is_set():
         raise Cancelled
-    # до точного размера могло не хватить предела в 4x, тогда имя говорит правду
-    suffix = name_suffix(suffix, "4x" if factor == MAX_SCALE else size, model)
-    dpi = PRESETS[size][3] if size in PRESETS else None
+    suffix = name_suffix(suffix, size, model)
     if out_dir and sub:
         folder = folder / sub
         folder.mkdir(parents=True, exist_ok=True)
-    return save_image(im, pic.icc, folder, f"{path.stem}{suffix}", fmt, dpi, pic.exif, quality)
+    return save_image(im, pic.icc, folder, f"{path.stem}{suffix}", fmt, pic.exif, quality)
 
 
 def decode_for_view(path, side, target):

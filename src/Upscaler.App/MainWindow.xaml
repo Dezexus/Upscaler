@@ -52,7 +52,6 @@
                 </Border>
                 <Button x:Name="EndCompareButton" Content="Закончить сравнение" VerticalAlignment="Center" Visibility="Collapsed" Click="OnEndCompare"
                         ToolTipService.ToolTip="Вернуться к обычному просмотру с выбранной моделью"/>
-                <TextBlock x:Name="ViewInfo" Grid.Column="1" TextWrapping="NoWrap" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Style="{StaticResource Caption}"/>
                 <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6">
                     <TextBlock x:Name="ZoomText" VerticalAlignment="Center" MinWidth="44" TextAlignment="Right" Style="{StaticResource Caption}"
                                ToolTipService.ToolTip="100 % — один пиксель результата на один пиксель экрана"/>
@@ -91,8 +90,8 @@
             </Grid.RowDefinitions>
             <ScrollViewer>
                 <StackPanel Spacing="8" Margin="0,0,0,12">
-                <!-- объекты удаляются до увеличения, поэтому блок первый; пока он раскрыт, в просмотре кисть -->
-                <Expander x:Name="EraseExpander" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="12" Expanding="OnEraseExpanding" Collapsed="OnEraseCollapsed"
+                <!-- объекты удаляются до увеличения, поэтому блок первый -->
+                <Expander x:Name="EraseExpander" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="12"
                           AutomationProperties.Name="Удаление объектов">
                     <Expander.Header>
                         <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8" Padding="0,8">
@@ -106,14 +105,16 @@
                     </Expander.Header>
                     <StackPanel x:Name="ErasePanel" Spacing="8">
                         <Border Style="{StaticResource SegmentHost}">
-                            <Grid ColumnDefinitions="*,*">
-                                <RadioButton x:Name="BrushTool" GroupName="EraseTool" Content="Кисть" IsChecked="True" Style="{StaticResource Segment}" Checked="OnEraseTool"
+                            <Grid ColumnDefinitions="1.3*,*,1.1*">
+                                <RadioButton x:Name="ViewTool" GroupName="EraseTool" Content="Просмотр" Padding="4,5" IsChecked="True" Style="{StaticResource Segment}" Checked="OnEraseTool"
+                                             ToolTipService.ToolTip="Ничего не выделять: двигать картинку и сравнивать до и после"/>
+                                <RadioButton x:Name="BrushTool" Grid.Column="1" GroupName="EraseTool" Content="Кисть" Padding="4,5" Style="{StaticResource Segment}" Checked="OnEraseTool"
                                              ToolTipService.ToolTip="Закрасить объект от руки"/>
-                                <RadioButton x:Name="AreaTool" Grid.Column="1" GroupName="EraseTool" Content="Область" Style="{StaticResource Segment}" Checked="OnEraseTool"
+                                <RadioButton x:Name="AreaTool" Grid.Column="2" GroupName="EraseTool" Content="Область" Padding="4,5" Style="{StaticResource Segment}" Checked="OnEraseTool"
                                              ToolTipService.ToolTip="Обвести место, а внутри выделить всё или только один цвет, например белый текст"/>
                             </Grid>
                         </Border>
-                        <StackPanel x:Name="BrushOptions" Spacing="8" Margin="0,6,0,0">
+                        <StackPanel x:Name="BrushOptions" Spacing="8" Margin="0,6,0,0" Visibility="Collapsed">
                             <Grid ColumnDefinitions="*,Auto" >
                                 <TextBlock Text="Размер кисти"/>
                                 <TextBlock x:Name="BrushText" Grid.Column="1" Text="40" Style="{StaticResource Caption}" VerticalAlignment="Center"/>
@@ -164,7 +165,7 @@
                                 </StackPanel>
                             </Button>
                         </Grid>
-                        <Button x:Name="ApplyEraseButton" HorizontalAlignment="Stretch" Style="{StaticResource AccentButtonStyle}" Click="OnApplyErase"
+                        <Button x:Name="ApplyEraseButton" Visibility="Collapsed" HorizontalAlignment="Stretch" Style="{StaticResource AccentButtonStyle}" Click="OnApplyErase"
                                 AutomationProperties.Name="Удалить выделенное" ToolTipService.ToolTip="Убрать всё выделенное и дорисовать фон (Enter)">
                             <StackPanel Orientation="Horizontal" Spacing="8">
                                 <ProgressRing x:Name="EraseRing" Width="14" Height="14" MinWidth="14" MinHeight="14" Visibility="Collapsed"/>
@@ -173,7 +174,7 @@
                         </Button>
                     </StackPanel>
                 </Expander>
-                <Expander x:Name="UpscaleExpander" IsExpanded="True" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="12" Expanding="OnUpscaleExpanding"
+                <Expander x:Name="UpscaleExpander" IsExpanded="True" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="12"
                           AutomationProperties.Name="Увеличение">
                     <Expander.Header>
                         <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8" Padding="0,8">
@@ -186,20 +187,20 @@
                         </Grid>
                     </Expander.Header>
                     <StackPanel x:Name="UpscalePanel" Spacing="6">
-                    <Border Style="{StaticResource SegmentHost}">
-                        <Grid ColumnDefinitions="*,*,*,1.4*">
-                            <RadioButton x:Name="Scale1" Grid.Column="0" GroupName="Scale" Content="1x" Style="{StaticResource Segment}" Checked="OnOptionChecked"
-                                         ToolTipService.ToolTip="Улучшить без увеличения: размер останется прежним"/>
-                            <RadioButton x:Name="Scale2" Grid.Column="1" GroupName="Scale" Content="2x" Style="{StaticResource Segment}" Checked="OnOptionChecked"/>
-                            <RadioButton x:Name="Scale4" Grid.Column="2" GroupName="Scale" Content="4x" Style="{StaticResource Segment}" Checked="OnOptionChecked"/>
-                            <RadioButton x:Name="ScaleExact" Grid.Column="3" GroupName="Scale" Content="Точно" Style="{StaticResource Segment}" Checked="OnOptionChecked"
-                                         ToolTipService.ToolTip="Под экран, лист бумаги или своё число пикселей"/>
-                        </Grid>
-                    </Border>
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Text="Во сколько раз" Style="{StaticResource BodyStrongTextBlockStyle}"/>
+                        <TextBlock x:Name="ScaleText" Grid.Column="1" Style="{StaticResource Caption}" VerticalAlignment="Center"/>
+                    </Grid>
+                    <Slider x:Name="ScaleSlider" Minimum="1" Maximum="4" Value="4" StepFrequency="0.1" SmallChange="0.1" LargeChange="1" TickFrequency="1" TickPlacement="Outside"
+                            IsThumbToolTipEnabled="False" Margin="0,-4,0,-6" ValueChanged="OnScaleChanged" AutomationProperties.Name="Во сколько раз увеличить"/>
+                    <Grid ColumnDefinitions="*,Auto,*" ColumnSpacing="8">
+                        <NumberBox x:Name="WidthBox" Header="Ширина" SmallChange="10" ValueChanged="OnSideChanged"
+                                   ToolTipService.ToolTip="Ширина результата в пикселях. Высота подстроится сама"/>
+                        <TextBlock Grid.Column="1" Text="×" VerticalAlignment="Bottom" Margin="0,0,0,6"/>
+                        <NumberBox x:Name="HeightBox" Grid.Column="2" Header="Высота" SmallChange="10" ValueChanged="OnSideChanged"
+                                   ToolTipService.ToolTip="Высота результата в пикселях. Ширина подстроится сама"/>
+                    </Grid>
                     <TextBlock x:Name="SizeHint" Text="Улучшение без увеличения. Лучше всего убирает следы сжатия на рисунках; на фото сначала посмотрите превью" TextWrapping="Wrap" Style="{StaticResource Caption}"/>
-                    <ComboBox x:Name="ExactBox" HorizontalAlignment="Stretch" SelectionChanged="OnExactChanged" AutomationProperties.Name="Точный размер"/>
-                    <NumberBox x:Name="CustomBox" Header="Длинная сторона, пикселей" Minimum="16" Maximum="30000" SmallChange="100"
-                               SpinButtonPlacementMode="Compact" ValueChanged="OnCustomSideChanged"/>
 
                     <TextBlock Text="Модель" Margin="0,14,0,0" Style="{StaticResource BodyStrongTextBlockStyle}"/>
                     <StackPanel x:Name="ModelPanel" Spacing="6"/>
@@ -216,8 +217,7 @@
                     <Slider x:Name="StrengthSlider" Minimum="10" Maximum="100" StepFrequency="5" SmallChange="5" Margin="0,-4,0,-6" ValueChanged="OnStrengthChanged"
                             AutomationProperties.Name="Сила обработки"
                             ToolTipService.ToolTip="Убавьте, если результат слишком резкий или «нарисованный». После превью изменения видны сразу"/>
-                    <TextBlock x:Name="ResultText" Margin="0,14,0,0" TextWrapping="Wrap" Style="{StaticResource Caption}"/>
-                    <Button x:Name="PreviewButton" Content="Превью видимого участка" HorizontalAlignment="Stretch" Click="OnPreview"
+                    <Button x:Name="PreviewButton" Margin="0,8,0,0" Content="Превью видимого участка" HorizontalAlignment="Stretch" Click="OnPreview"
                             ToolTipService.ToolTip="Быстро обработать только то, что видно в просмотре. Файл не сохраняется"/>
                     </StackPanel>
                 </Expander>

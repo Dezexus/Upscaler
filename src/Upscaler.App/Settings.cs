@@ -8,8 +8,6 @@ public class Settings
     public string? Model { get; set; }  // имя файла
     public string Size { get; set; } = "";      // см. OutputSize
     public bool Upscale { get; set; } = true;   // эффект «Увеличение» включён
-    public string Exact { get; set; } = "4K";   // выбор в списке «Точно»
-    public int CustomSide { get; set; } = 3000;
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? Scale { get; set; }             // из старых настроек: 2 или 4
     public string Format { get; set; } = "png";
@@ -43,6 +41,7 @@ public class Settings
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { s = new(); }
         if (s.Size == "") s.Size = s.Scale == 2 ? "2x" : "4x";
         if (s.Size == OutputSize.AsIs) (s.Size, s.Upscale) = ("4x", false);
+        if (!OutputSize.IsValid(s.Size)) s.Size = "4x";  // из старых настроек: 4K, A4, 5000px
         s.Scale = null;
         if (s.KeepLocation == false) s.Meta = "no_gps";
         s.KeepLocation = null;

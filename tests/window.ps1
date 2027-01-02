@@ -1,4 +1,4 @@
-﻿# Проверка настоящего окна. Запускать через test.ps1 или отдельно: .\tests\window.ps1
+﻿# Проверка настоящего окна. Запускать через run.ps1 или отдельно: .\tests\window.ps1
 # Сборка кладётся в отдельную папку со своими настройками, рабочая программа и её папка app не затрагиваются.
 # Выключение компьютера и удаление моделей здесь намеренно не проверяются.
 $ErrorActionPreference = 'Stop'
@@ -48,6 +48,14 @@ function Switch-Effect($id) { (Get-Control $id).GetCurrentPattern([Windows.Autom
 function Open-Block($id, $open = $true) {
     $pattern = (Get-Control $id).GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern)
     if ($open) { $pattern.Expand() } else { $pattern.Collapse() }
+}
+function Set-Scale($value) { (Get-Control 'ScaleSlider').GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern).SetValue($value) }
+function Get-Side($id) {  # само поле ввода внутри NumberBox
+    (Get-Control $id).FindFirst('Subtree', (New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Edit)))
+}
+function Test-Size($w, $h) {
+    $shown = 'WidthBox', 'HeightBox' | ForEach-Object { (Get-Side $_).GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value }
+    "$shown" -eq "$w $h"
 }
 function Select-Option($id) { (Get-Control $id).GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select() }
 function Select-Item($id, $text) {
@@ -198,7 +206,7 @@ open(sys.argv[1] + '/broken.jpg', 'wb').write(b'not a picture')
     Select-Item 'ThemeBox' 'Светлая'
     Invoke-Button 'CloseButton'
     Wait-For 'настройки закрылись' { -not (Get-Control 'ThemeBox') } 5
-    Select-Option 'Scale4'
+    Set-Scale 4
     Wait-For 'готовая картинка ждёт нового экспорта' { Test-Text 'Настройки изменены' } 5
     Invoke-Button 'ExportOptionsButton'
     Wait-For 'параметры экспорта открылись' { Get-Control 'NamingBox' } 5
@@ -212,15 +220,45 @@ open(sys.argv[1] + '/broken.jpg', 'wb').write(b'not a picture')
     $picture = Get-Picture 'photo_4x_Фото.jpg'
     Assert 'файл 4x верного размера, данных о съёмке нет' ($picture.Size -eq '640x480' -and -not $picture.Camera)
 
+    Assert 'поля показывают размер результата' (Test-Size 640 480)
+    Set-Scale 1.5
+    Wait-For 'ползунок меняет поля' { (Test-Size 240 180) -and (Test-Text '1,5x') } 5
+    foreach ($try in @('WidthBox', '333', 333, 250), @('HeightBox', '301', 401, 301), @('WidthBox', '9999', 640, 480), @('WidthBox', '5', 160, 120)) {
+        $box = Get-Side $try[0]
+        $box.SetFocus()
+        $box.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($try[1])
+        (Get-Control 'StrengthSlider').SetFocus()
+        Wait-For "введено $($try[1]), получится $($try[2])×$($try[3])" { Test-Size $try[2] $try[3] } 5
+    }
+    Set-Scale 2.5
+    Start-Sleep -Milliseconds 500
+    if ($env:UPSCALER_SHOT) { Save-Screenshot ($env:UPSCALER_SHOT -replace '\.png$', '-factor.png') }
+    Set-Scale 4
+    Wait-For 'снова 4x' { (Test-Size 640 480) -and (Test-Text '4x') } 5
+
     Open-Block 'EraseExpander'
-    Wait-For 'кисть включена' { Get-Control 'UndoButton' } 5
-    Wait-For 'с кистью блок увеличения свёрнут, но виден' { -not (Get-Control 'StrengthSlider') -and (Get-Control 'UpscaleSwitch') } 5
+    Wait-For 'блок удаления раскрыт' { Get-Control 'UndoButton' } 5
+    Start-Sleep -Milliseconds 500
+    Assert 'второй блок остался раскрытым, кисть сама не включилась' ((Get-Control 'StrengthSlider') -and -not (Get-Control 'BrushSlider') -and (Test-Enabled 'ModeSide'))
+    if ($env:UPSCALER_SHOT) { Save-Screenshot ($env:UPSCALER_SHOT -replace '\.png$', '-both.png') }
+    Select-Option 'BrushTool'
+    Wait-For 'кисть включена' { Get-Control 'BrushSlider' } 5
     Assert 'отменять пока нечего' (-not (Test-Enabled 'UndoButton'))
     Invoke-Stroke
     Wait-For 'мазок виден и ничего не удаляет сам' { Test-Enabled 'ApplyEraseButton' } 5
-    Open-Block 'UpscaleExpander'
+    Open-Block 'UpscaleExpander' $false
     Start-Sleep -Milliseconds 700
-    Assert 'с мазками кисть не закрывается' (-not (Get-Control 'StrengthSlider') -and (Test-Enabled 'ApplyEraseButton'))
+    Assert 'сворачивание увеличения не трогает удаление' (-not (Get-Control 'StrengthSlider') -and (Test-Enabled 'ApplyEraseButton'))
+    Open-Block 'EraseExpander' $false
+    Start-Sleep -Milliseconds 700
+    Assert 'можно свернуть оба блока' (-not (Get-Control 'StrengthSlider') -and -not (Get-Control 'UndoButton'))
+    Open-Block 'EraseExpander'
+    Wait-For 'мазок после сворачивания на месте' { Test-Enabled 'ApplyEraseButton' } 5
+    Assert 'увеличение само не раскрылось' (-not (Get-Control 'StrengthSlider'))
+    Open-Block 'UpscaleExpander'
+    Select-Option 'ViewTool'
+    Start-Sleep -Milliseconds 500
+    Assert 'с мазками кисть не выключается' ((Get-Control 'BrushSlider') -and (Test-Enabled 'ApplyEraseButton'))
     Switch-Effect 'EraseSwitch'
     Start-Sleep -Milliseconds 300
     Assert 'с мазками удаление не выключается' (Test-Enabled 'ApplyEraseButton')
@@ -272,8 +310,8 @@ open(sys.argv[1] + '/broken.jpg', 'wb').write(b'not a picture')
     }
     else { Write-Host 'ПРОПУЩЕНО: пробел, окно не удалось сделать активным' -ForegroundColor Yellow }
     if ($env:UPSCALER_SHOT) { Save-Screenshot $env:UPSCALER_SHOT }
-    Open-Block 'EraseExpander' $false
-    Wait-For 'кисть закрыта, увеличение снова раскрыто' { -not (Get-Control 'UndoButton') -and (Get-Control 'StrengthSlider') } 5
+    Select-Option 'ViewTool'
+    Wait-For 'кисть выключена, оба блока раскрыты' { -not (Get-Control 'BrushSlider') -and (Get-Control 'UndoButton') -and (Get-Control 'StrengthSlider') } 5
     Invoke-Button 'StartButton'
     Wait-For 'картинка без объекта обработана' { Test-Path "$dir\in\photo_4x_Фото_2.jpg" }
     Wait-For 'окно освободилось' { Test-Enabled 'PreviewButton' }

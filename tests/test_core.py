@@ -222,27 +222,24 @@ def test_format_limit(tmp_path):
 
 @pytest.mark.parametrize("w,h,size,expected", [
     (1000, 500, "1x", (1000, 500)),
-    (1000, 500, "4K", (3840, 1920)),
-    (500, 1000, "4K", (1920, 3840)),
-    (6000, 4000, "4K", (3840, 2560)),     # уменьшение
-    (100, 50, "4K", (400, 200)),          # больше 4x не увеличивается
-    (1000, 1000, "A4", (2480, 2480)),     # на лист помещается по короткой стороне
-    (1000, 700, "10x15", (1687, 1181)),
-    (999, 333, "1500px", (1500, 500)),
+    (1000, 500, "2x", (2000, 1000)),
+    (1000, 500, "1.5x", (1500, 750)),
+    (333, 101, "3.25x", (1082, 328)),
+    (100, 50, "4x", (400, 200)),
+    (1234, 777, "1.555916x", (1920, 1209)),  # ширина 1920 из окна
 ])
 def test_output_size(w, h, size, expected):
     assert core.output_size(w, h, size) == expected
 
 
-@pytest.mark.parametrize("size", ["3x", "0px", "", "abc"])
+@pytest.mark.parametrize("size", ["0.5x", "0x", "4.01x", "5x", "12x", "1.5555555x", "1,5x", "300px", "4K", "", "abc"])
 def test_unknown_size(size):
     with pytest.raises(core.UpscaleError):
         core.output_size(10, 10, size)
 
 
 @pytest.mark.parametrize("size,expected,name", [
-    ("1x", (200, 100), "a_1x.png"), ("300px", (300, 150), "a_300px.png"), ("150px", (150, 75), "a_150px.png"),
-    ("4K", (800, 400), "a_4x.png"),
+    ("1x", (200, 100), "a_1x.png"), ("1.5x", (300, 150), "a_1.5x.png"), ("3x", (600, 300), "a_3x.png"), ("1.556x", (311, 156), "a_1.56x.png"), ("1.999x", (400, 200), "a_2x.png"),
 ])
 def test_exact_files(tmp_path, size, expected, name):
     Image.fromarray(noise(100, 200, 4)).save(tmp_path / "a.png")
@@ -250,14 +247,6 @@ def test_exact_files(tmp_path, size, expected, name):
     assert out.name == name
     with Image.open(out) as im:
         assert (im.size, im.mode) == (expected, "RGBA")
-
-
-@pytest.mark.parametrize("fmt", ["png", "jpg"])
-def test_print_dpi(tmp_path, fmt):
-    Image.fromarray(noise(700, 1000)).save(tmp_path / "a.png")
-    with Image.open(core.process_file(tmp_path / "a.png", FakeUpscaler(), "art", "10x15", fmt)) as im:
-        assert im.size == (1687, 1181)
-        assert round(im.info["dpi"][0]) == 300
 
 
 def test_1x_has_no_seams():
@@ -271,7 +260,7 @@ def test_1x_has_no_seams():
     assert np.abs(tiles.astype(int) - rgb).max() <= 2
 
 
-@pytest.mark.parametrize("size", ["1x", "4x", "777px"])
+@pytest.mark.parametrize("size", ["1x", "4x", "1.94x"])
 def test_preview_matches_result(tmp_path, size):
     y, x = np.mgrid[0:300, 0:400]
     Image.fromarray(np.stack([x * 0.6, y * 0.8, x * 0.3 + y * 0.3], axis=-1).astype(np.uint8)).save(tmp_path / "a.png")
@@ -334,12 +323,6 @@ def test_suffix(tmp_path, suffix, name):
     Image.new("RGB", (10, 10)).save(tmp_path / "a.png")
     model = "4xRealWebPhoto_v4_dat2.safetensors"
     assert core.process_file(tmp_path / "a.png", FakeUpscaler(), model, "2x", "png", suffix=suffix).name == name
-
-
-def test_exif_print_dpi(tmp_path):
-    Image.new("RGB", (1000, 700)).save(tmp_path / "a.jpg", exif=photo_exif())
-    with Image.open(core.process_file(tmp_path / "a.jpg", FakeUpscaler(), "art", "10x15", "jpg")) as im:
-        assert im.getexif()[282] == 300 and round(im.info["dpi"][0]) == 300
 
 
 def test_bad_exif_is_not_fatal(tmp_path):
