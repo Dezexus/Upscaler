@@ -37,7 +37,7 @@
         </StackPanel>
 
         <!-- Просмотр и очередь -->
-        <Grid x:Name="MainArea" Grid.Row="1" Margin="16,4,0,0" RowSpacing="8">
+        <Grid x:Name="MainArea" Grid.Row="1" Margin="16,12,0,0" RowSpacing="8">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="*"/>
@@ -211,7 +211,7 @@
         <Grid x:Name="SideHost" Grid.Row="1" Grid.Column="1">
             <Border x:Name="PanelBack" Background="{ThemeResource SolidBackgroundFillColorBaseBrush}" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
                     BorderThickness="1,0,0,0" Visibility="Collapsed"/>
-            <Grid x:Name="SidePanel" Padding="16,4,16,16">
+            <Grid x:Name="SidePanel" Padding="16,12,16,16">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="*"/>
                     <RowDefinition Height="Auto"/>
