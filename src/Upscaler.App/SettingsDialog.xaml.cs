@@ -8,69 +8,22 @@ namespace UpscalerApp;
 /// То, что меняют редко. Действует сразу, на диск настройки пишет окно, когда диалог закрыт.
 public sealed partial class SettingsDialog : ContentDialog
 {
-    static readonly string[] Namings = ["size", "model", "custom"], Metas = ["all", "no_gps", "none"], Themes = ["dark", "light", "system"];
+    static readonly string[] Themes = ["dark", "light", "system"];
 
     readonly Settings settings;
-    readonly string modelTitle;
     readonly bool ready;  // до этого момента события полей - не от пользователя
 
     public event Action? ModelDeleted, ThemeChanged;
 
-    public SettingsDialog(Settings settings, IEnumerable<ModelInfo> own, string modelTitle)
+    public SettingsDialog(Settings settings, IEnumerable<ModelInfo> own)
     {
-        (this.settings, this.modelTitle) = (settings, modelTitle);
+        this.settings = settings;
         InitializeComponent();
-        NamingBox.SelectedIndex = Math.Max(0, Array.IndexOf(Namings, settings.Naming));
-        SuffixBox.Text = settings.CustomSuffix;
-        QualitySlider.Value = settings.Quality;
-        MetaBox.SelectedIndex = Math.Max(0, Array.IndexOf(Metas, settings.Meta));
         DoneBox.SelectedIndex = settings.ShutDownWhenDone ? 2 : settings.OpenWhenDone ? 1 : 0;
         ThemeBox.SelectedIndex = Math.Max(0, Array.IndexOf(Themes, settings.Theme));
         foreach (var m in own) ModelList.Children.Add(Row(m));
         ShowHint();
-        ShowName();
-        QualityText.Text = $"{settings.Quality}";
         ready = true;
-    }
-
-    void ShowName()
-    {
-        SuffixBox.Visibility = settings.Naming == "custom" ? Visibility.Visible : Visibility.Collapsed;
-        NameExample.Text = "Пример: фото" + settings.Suffix.Replace("{size}", settings.Size).Replace("{model}", modelTitle) + "." + settings.Format;
-    }
-
-    void OnNamingChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (!ready) return;
-        settings.Naming = Namings[NamingBox.SelectedIndex];
-        ShowName();
-    }
-
-    void OnSuffixChanged(object sender, TextChangedEventArgs e)
-    {
-        if (!ready) return;
-        var allowed = string.Concat(SuffixBox.Text.Split(Path.GetInvalidFileNameChars()));
-        if (allowed != SuffixBox.Text)
-        {
-            int at = SuffixBox.SelectionStart - (SuffixBox.Text.Length - allowed.Length);
-            SuffixBox.Text = allowed;  // событие придёт ещё раз
-            SuffixBox.SelectionStart = Math.Max(0, at);
-            return;
-        }
-        settings.CustomSuffix = allowed;
-        ShowName();
-    }
-
-    void OnQualityChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
-    {
-        if (!ready) return;
-        settings.Quality = (int)e.NewValue;
-        QualityText.Text = $"{settings.Quality}";
-    }
-
-    void OnMetaChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (ready) settings.Meta = Metas[MetaBox.SelectedIndex];
     }
 
     void OnDoneChanged(object sender, SelectionChangedEventArgs e)

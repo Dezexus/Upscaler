@@ -13,10 +13,36 @@ using Windows.UI;
 
 namespace UpscalerApp;
 
-public enum CompareMode { Slider, Side, Result, Models }
+public enum CompareMode { Slider, Side, Result, Models, Erase }
 
 /// Окошко одной модели в сравнении. Busy - превью ещё считается.
 public record ModelPane(string File, string Title, IReadOnlyList<Patch> Patches, bool Busy, bool Selected);
+
+/// Что выделено для удаления. Точки - в пикселях исходника.
+public abstract class Mark(List<Vector2> points) { public List<Vector2> Points { get; } = points; }
+
+public class Stroke(List<Vector2> points, double radius) : Mark(points) { public double Radius { get; } = radius; }
+
+/// Что выделять в области. Color = null - всё подряд; Tolerance - в процентах, Grow - в пикселях исходника.
+public record AreaRule(string? Color, int Tolerance, int Grow);
+
+/// Обведённая область. Маску считает модуль обработки: Shown - для какого правила она на экране.
+public class Area(List<Vector2> points, AreaRule rule) : Mark(points)
+{
+    public AreaRule Rule { get; set; } = rule;
+    public AreaRule? Shown { get; set; }
+    public CanvasBitmap? Mask { get; private set; }
+    public Rect Region { get; private set; }
+    public bool Dropped { get; private set; }
+
+    public void SetMask(CanvasBitmap? mask, Rect region)
+    {
+        Mask?.Dispose();
+        (Mask, Region) = (mask, region);
+    }
+
+    public void Drop() { SetMask(null, default); Dropped = true; }
+}
 
 /// Просмотр «до/после»: масштаб, перемещение, ползунок. Координаты - в пикселях исходника.
 public partial class Viewer : UserControl
@@ -40,11 +66,28 @@ public partial class Viewer : UserControl
     CompareMode mode;
     float strength = 1;
 
-    enum Drag { None, Pan, Split }
+    enum Drag { None, Pan, Split, Paint, Outline }
     Drag drag;
     Point last, pressed;
 
+    // кисть: мазки копятся, пока закрашенное не удалят; отменённые можно вернуть
+    readonly List<Mark> strokes = [];
+    readonly Stack<Mark> undone = [];
+    List<Vector2>? outline;  // область, которую сейчас обводят
+    Point? hover;
+    bool over, hand, showBrush;
+    static readonly CanvasStrokeStyle RoundStroke = new() { StartCap = CanvasCapStyle.Round, EndCap = CanvasCapStyle.Round, LineJoin = CanvasLineJoin.Round };
+    static readonly CanvasStrokeStyle Dashes = new() { DashStyle = CanvasDashStyle.Dash };
+    static readonly Color BrushColor = Color.FromArgb(255, 255, 60, 60);
+
     public event Action? ViewChanged;
+    public event Action? StrokesChanged;
+    /// Обвели область.
+    public event Action<List<Vector2>>? AreaDrawn;
+    /// Щёлкнули по картинке инструментом «Область».
+    public event Action<Vector2>? PointPicked;
+    /// Ctrl и колесо: кисть крупнее (1) или мельче (-1).
+    public event Action<int>? BrushStep;
     /// В сравнении моделей щёлкнули по окошку: имя файла модели.
     public event Action<string>? PanePicked;
 
@@ -59,7 +102,18 @@ public partial class Viewer : UserControl
         PointerPressed += OnPressed;
         PointerMoved += OnMoved;
         PointerReleased += OnReleased;
-        PointerCaptureLost += (_, _) => drag = Drag.None;
+        PointerCaptureLost += (_, _) =>
+        {
+            if (drag == Drag.Paint && strokes.Count > 0) strokes.RemoveAt(strokes.Count - 1);  // мазок прервали
+            outline = null;
+            drag = Drag.None;
+            ShowCursor(last);
+            StrokesChanged?.Invoke();
+        };
+        PointerEntered += (_, _) => { over = true; showBrush = false; };
+        PointerExited += (_, _) => { over = false; hover = null; if (mode == CompareMode.Erase) canvas.Invalidate(); };
+        IsTabStop = true;  // чтобы пробел и Enter не нажимали кнопку, на которой остался фокус
+        UseSystemFocusVisuals = true;
         DoubleTapped += OnDoubleTapped;
         Unloaded += (_, _) => canvas.RemoveFromVisualTree();
     }
@@ -103,8 +157,132 @@ public partial class Viewer : UserControl
         after?.Dispose();
         SetDetail(false, null);
         SetDetail(true, null);
+        DropMarks();
         (before, after, patches, image) = (bitmap, null, [], new Size(width, height));
         Fit();
+    }
+
+    /// Та же картинка после правки: вид остаётся на месте.
+    public void SetBefore(CanvasBitmap bitmap)
+    {
+        before?.Dispose();
+        SetDetail(false, null);
+        before = bitmap;
+        Refresh();
+    }
+
+    public void AddEdit(Edit edit)
+    {
+        if (before is not null) SetBefore(WithEdits(before, new Rect(0, 0, 1, 1), [edit]));
+    }
+
+    /// Копия картинки с удалёнными объектами. part - какая это часть исходника, в долях.
+    public CanvasBitmap WithEdits(CanvasBitmap bitmap, Rect part, IReadOnlyList<Edit> edits)
+    {
+        var px = bitmap.SizeInPixels;
+        var result = new CanvasRenderTarget(bitmap, px.Width, px.Height, 96);
+        double kx = px.Width / (part.Width * image.Width), ky = px.Height / (part.Height * image.Height);
+        using var ds = result.CreateDrawingSession();
+        ds.Clear(Colors.Transparent);
+        ds.DrawImage(bitmap);
+        ds.Antialiasing = CanvasAntialiasing.Aliased;
+        foreach (var e in edits)
+        {
+            var size = e.Bitmap.SizeInPixels;
+            var r = e.Region;
+            var place = new Rect((r.X - part.X * image.Width) * kx, (r.Y - part.Y * image.Height) * ky, r.Width * kx, r.Height * ky);
+            // сначала стереть старое: на прозрачной картинке сквозь правку был бы виден сам объект.
+            // Рисовать картинку с Copy нельзя: Win2D очистил бы и всё вокруг неё
+            ds.Blend = CanvasBlend.Copy;
+            ds.FillRectangle(place, Colors.Transparent);
+            ds.Blend = CanvasBlend.SourceOver;
+            ds.DrawImage(e.Bitmap, place, new Rect(0, 0, size.Width, size.Height), 1, CanvasImageInterpolation.HighQualityCubic);
+        }
+        return result;
+    }
+
+    /// Диаметр кисти на экране: чем крупнее картинка, тем точнее мазок.
+    public double BrushSize
+    {
+        get => brushSize;
+        set { brushSize = value; showBrush = !over; canvas.Invalidate(); }  // меняют ползунком: размер виден посередине
+    }
+    double brushSize = 40;
+    public bool CanPaint { get; set; }
+    public IReadOnlyList<Mark> Strokes => strokes;
+
+    bool areaTool;
+    /// Инструмент: обводить область, а не рисовать кистью.
+    public bool AreaTool { get => areaTool; set { areaTool = value; canvas.Invalidate(); } }
+
+    public void AddArea(Area area)
+    {
+        DropUndone();
+        strokes.Add(area);
+        ChangeStrokes();
+    }
+
+    /// Маска области изменилась.
+    public void RefreshMarks() => canvas.Invalidate();
+
+    void DropUndone()
+    {
+        foreach (var a in undone.OfType<Area>()) a.Drop();
+        undone.Clear();
+    }
+
+    void DropMarks()
+    {
+        foreach (var a in strokes.OfType<Area>()) a.Drop();
+        strokes.Clear();
+        DropUndone();
+    }
+    public bool CanRedoStroke => undone.Count > 0;
+    public bool IsPointerOver => over;
+
+    string hint = "";
+    /// Подсказка в режиме кисти.
+    public void SetHint(string text)
+    {
+        if (hint == text) return;
+        hint = text;
+        canvas.Invalidate();
+    }
+
+    public void ClearStrokes()
+    {
+        DropMarks();
+        ChangeStrokes();
+    }
+
+    public void UndoStroke()
+    {
+        if (strokes.Count == 0) return;
+        undone.Push(strokes[^1]);
+        strokes.RemoveAt(strokes.Count - 1);
+        ChangeStrokes();
+    }
+
+    public void RedoStroke()
+    {
+        if (!undone.TryPop(out var s)) return;
+        strokes.Add(s);
+        ChangeStrokes();
+    }
+
+    void ChangeStrokes() { canvas.Invalidate(); StrokesChanged?.Invoke(); }
+
+    /// Зажат пробел: мышь двигает картинку, что бы ни было под ней. Начатый мазок при этом не прерывается.
+    public bool Hand
+    {
+        get => hand;
+        set
+        {
+            if (hand == value) return;
+            hand = value;
+            ShowCursor(last);
+            canvas.Invalidate();
+        }
     }
 
     public void SetAfter(CanvasBitmap? bitmap)
@@ -125,7 +303,7 @@ public partial class Viewer : UserControl
     /// Какую часть картинки (в долях) нужно догрузить без уменьшения; null, если всё и так чётко.
     public Rect? NeedsDetail(bool ofAfter)
     {
-        bool shown = ofAfter ? mode != CompareMode.Models : mode != CompareMode.Result || Shown is null;
+        bool shown = ofAfter ? mode is not (CompareMode.Models or CompareMode.Erase) : mode != CompareMode.Result || Shown is null;
         if (!shown || (ofAfter ? Shown : before) is not { } bitmap || !Lacks(bitmap)) return null;
         double w = PaneWidth / zoom / 2, h = PaneHeight / zoom / 2;
         double x0 = Math.Max(0, center.X - w), x1 = Math.Min(image.Width, center.X + w);
@@ -248,6 +426,12 @@ public partial class Viewer : UserControl
     void OnWheel(object sender, PointerRoutedEventArgs e)
     {
         var p = e.GetCurrentPoint(this);
+        if (mode == CompareMode.Erase && e.KeyModifiers.HasFlag(Windows.System.VirtualKeyModifiers.Control))
+        {
+            BrushStep?.Invoke(Math.Sign(p.Properties.MouseWheelDelta));
+            e.Handled = true;
+            return;
+        }
         ZoomTo(zoom * Math.Pow(1.2, p.Properties.MouseWheelDelta / 120.0), ToPane(p.Position));
         e.Handled = true;
     }
@@ -255,23 +439,64 @@ public partial class Viewer : UserControl
     void OnPressed(object sender, PointerRoutedEventArgs e)
     {
         if (!HasImage) return;
-        last = pressed = e.GetCurrentPoint(this).Position;
-        drag = NearSplit(last) ? Drag.Split : Drag.Pan;
+        var point = e.GetCurrentPoint(this);
+        last = pressed = point.Position;
+        Focus(FocusState.Pointer);
+        drag = !hand && NearSplit(last) ? Drag.Split : Drag.Pan;
+        if (mode == CompareMode.Erase && !hand && point.Properties.IsLeftButtonPressed)
+        {
+            if (!CanPaint) { drag = Drag.None; return; }
+            if (areaTool)
+            {
+                drag = Drag.Outline;
+                outline = [ToImage(last)];
+            }
+            else
+            {
+                drag = Drag.Paint;
+                DropUndone();
+                strokes.Add(new Stroke([ToImage(last)], BrushSize / 2 / zoom));
+            }
+            canvas.Invalidate();
+        }
         CapturePointer(e.Pointer);
+        ShowCursor(last);
     }
 
     void OnReleased(object sender, PointerRoutedEventArgs e)
     {
         var p = e.GetCurrentPoint(this).Position;
-        bool click = drag == Drag.Pan && Math.Abs(p.X - pressed.X) < 4 && Math.Abs(p.Y - pressed.Y) < 4;
+        bool click = drag == Drag.Pan && !hand && Math.Abs(p.X - pressed.X) < 4 && Math.Abs(p.Y - pressed.Y) < 4;
+        bool painted = drag == Drag.Paint;
+        var drawn = drag == Drag.Outline ? outline : null;
+        outline = null;
         drag = Drag.None;
         ReleasePointerCapture(e.Pointer);
+        ShowCursor(p);
+        if (painted) StrokesChanged?.Invoke();
+        if (drawn is null) return;
+        canvas.Invalidate();
+        bool still = Math.Abs(p.X - pressed.X) < 4 && Math.Abs(p.Y - pressed.Y) < 4;
+        if (drawn.Count > 2 && Spread(drawn) * zoom > 6) AreaDrawn?.Invoke(drawn);
+        else if (still) PointPicked?.Invoke(drawn[0]);
         if (click && PaneAt(p) is { } pane) PanePicked?.Invoke(pane.File);
     }
+
+    /// Меньшая сторона области: случайный штрих областью не считается.
+    static double Spread(List<Vector2> p) => Math.Min(p.Max(v => v.X) - p.Min(v => v.X), p.Max(v => v.Y) - p.Min(v => v.Y));
+
+    Vector2 ToImage(Point p) => center + new Vector2((float)((p.X - PaneWidth / 2) / zoom), (float)((p.Y - PaneHeight / 2) / zoom));
 
     void OnMoved(object sender, PointerRoutedEventArgs e)
     {
         var p = e.GetCurrentPoint(this).Position;
+        if (mode == CompareMode.Erase)
+        {
+            hover = p;
+            if (drag == Drag.Paint && p != last) strokes[^1].Points.Add(ToImage(p));
+            if (drag == Drag.Outline && p != last) outline!.Add(ToImage(p));
+            canvas.Invalidate();
+        }
         if (drag == Drag.Split)
         {
             split = Math.Clamp(p.X / ActualWidth, 0, 1);
@@ -284,16 +509,21 @@ public partial class Viewer : UserControl
             ClampCenter();
             Refresh();
         }
-        else if (drag == Drag.None)
-            ProtectedCursor = InputSystemCursor.Create(NearSplit(p) ? InputSystemCursorShape.SizeWestEast
-                : PaneAt(p) is not null ? InputSystemCursorShape.Hand : InputSystemCursorShape.Arrow);
+        else if (drag == Drag.None) ShowCursor(p);
         last = p;
     }
+
+    void ShowCursor(Point p) => ProtectedCursor = InputSystemCursor.Create(
+        drag == Drag.Pan && (hand || mode == CompareMode.Erase) ? InputSystemCursorShape.SizeAll
+        : hand && drag == Drag.None ? InputSystemCursorShape.Hand
+        : NearSplit(p) ? InputSystemCursorShape.SizeWestEast
+        : mode == CompareMode.Erase ? InputSystemCursorShape.Cross
+        : PaneAt(p) is not null ? InputSystemCursorShape.Hand : InputSystemCursorShape.Arrow);
 
     void OnDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
     {
         var p = e.GetPosition(this);
-        if (NearSplit(p)) return;
+        if (hand || NearSplit(p) || mode == CompareMode.Erase) return;
         if (fitted) ZoomTo(scale / Dpi, ToPane(p)); else Fit();
     }
 
@@ -306,6 +536,11 @@ public partial class Viewer : UserControl
         if (mode == CompareMode.Models)
         {
             DrawModels(ds);
+            return;
+        }
+        if (mode == CompareMode.Erase)
+        {
+            DrawErase(ds);
             return;
         }
         if (!HasAfter)
@@ -347,6 +582,50 @@ public partial class Viewer : UserControl
                 if (w - x > 90) Label(ds, afterLabel, w - 12, w - x - 24, alignRight: true);
                 break;
         }
+    }
+
+    void DrawErase(CanvasDrawingSession ds)
+    {
+        var all = new Rect(0, 0, ActualWidth, ActualHeight);
+        DrawPane(ds, all, all, false);
+        Vector2 ToScreen(Vector2 p) => (p - center) * (float)zoom + new Vector2((float)PaneWidth / 2, (float)PaneHeight / 2);
+        using (ds.CreateLayer(0.55f))  // прозрачность общая, иначе пересечения мазков были бы темнее
+            foreach (var mark in strokes)
+            {
+                if (mark is Area { Mask: { } mask } area)
+                {
+                    var (a, b) = (ToScreen(new((float)area.Region.Left, (float)area.Region.Top)), ToScreen(new((float)area.Region.Right, (float)area.Region.Bottom)));
+                    DrawBitmap(ds, mask, new Rect(a.X, a.Y, b.X - a.X, b.Y - a.Y), all);
+                }
+                if (mark is not Stroke s) continue;
+                float radius = (float)(s.Radius * zoom);
+                if (s.Points.Count == 1) { ds.FillCircle(ToScreen(s.Points[0]), radius, BrushColor); continue; }
+                using var path = new CanvasPathBuilder(ds);
+                path.BeginFigure(ToScreen(s.Points[0]));
+                foreach (var p in s.Points.Skip(1)) path.AddLine(ToScreen(p));
+                path.EndFigure(CanvasFigureLoop.Open);
+                using var line = CanvasGeometry.CreatePath(path);
+                ds.DrawGeometry(line, BrushColor, radius * 2, RoundStroke);
+            }
+        foreach (var points in strokes.OfType<Area>().Select(a => a.Points).Append(outline))
+        {
+            if (points is not { Count: > 1 }) continue;
+            using var path = new CanvasPathBuilder(ds);
+            path.BeginFigure(ToScreen(points[0]));
+            foreach (var p in points.Skip(1)) path.AddLine(ToScreen(p));
+            path.EndFigure(CanvasFigureLoop.Closed);
+            using var line = CanvasGeometry.CreatePath(path);
+            ds.DrawGeometry(line, Color.FromArgb(200, 0, 0, 0), 2);
+            ds.DrawGeometry(line, Colors.White, 2, Dashes);  // видно и на светлом, и на тёмном
+        }
+        if (areaTool) { if (hint != "") Label(ds, hint, 12, ActualWidth - 24); return; }
+        var circle = showBrush ? new Point(ActualWidth / 2, ActualHeight / 2) : hover;
+        if (circle is { } h && CanPaint && (!hand || drag == Drag.Paint) && drag != Drag.Pan)
+        {
+            ds.DrawCircle((float)h.X, (float)h.Y, (float)BrushSize / 2, Color.FromArgb(160, 0, 0, 0), 3);
+            ds.DrawCircle((float)h.X, (float)h.Y, (float)BrushSize / 2, Colors.White, 1);
+        }
+        if (hint != "") Label(ds, hint, 12, ActualWidth - 24);
     }
 
     void DrawModels(CanvasDrawingSession ds)

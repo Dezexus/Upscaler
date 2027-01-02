@@ -13,6 +13,9 @@ public record ModelInfo(string File, string Title, string Hint, int Scale, bool 
 /// Превью: увеличенный кусок картинки. Region - в пикселях исходника.
 public record Patch(string Model, string Size, Rect Region, CanvasBitmap Bitmap);
 
+/// Удалённый объект: изменённый кусок картинки и его место в пикселях исходника. File читает модуль обработки.
+public record Edit(string File, Rect Region, CanvasBitmap Bitmap);
+
 /// С какими настройками сделан результат. Quality - только для JPG и WEBP.
 public record RunOptions(string Model, string Size, string Format, string? Folder, int? Quality, string Meta, int Strength);
 
@@ -26,11 +29,22 @@ public class QueueItem(int id, string path, string sub, int width, int height) :
     public int Width { get; } = width;
     public int Height { get; } = height;
     public List<Patch> Patches { get; } = [];
+    /// Удалённые объекты по порядку. Исходный файл не меняется.
+    public List<Edit> Edits { get; } = [];
+    /// Отменённые правки: их можно вернуть, пока не сделана новая.
+    public Stack<Edit> Undone { get; } = [];
+    /// У каждого набора правок своё значение: после отмены оно снова прежнее.
+    public string EditState => Applied.Count > 0 ? Applied[^1].File : "";
+    /// Включён ли эффект «Удаление объектов». Выключенные правки не теряются.
+    public bool UseEdits { get; set; } = true;
+    public IReadOnlyList<Edit> Applied => UseEdits ? Edits : [];
     public string? ResultPath { get; set; }
+    /// Каким был EditState, когда сделан результат.
+    public string ResultEdits { get; set; } = "";
     public RunOptions? ResultOptions { get; set; }
     public string? Error { get; private set; }
     public ItemState State { get; private set; }
-    /// Готово, но настройки с тех пор изменили: «Старт» обработает картинку заново.
+    /// Готово, но настройки с тех пор изменили: «Экспорт» обработает картинку заново.
     public bool Stale { get; private set; }
     public ImageSource? Thumbnail { get; private set; }
     public string SizeText { get; private set; } = "";
@@ -45,12 +59,12 @@ public class QueueItem(int id, string path, string sub, int width, int height) :
     public string StateText => State switch
     {
         ItemState.Working => "Обрабатывается",
-        ItemState.Done => Stale ? "Настройки изменены" : "Готово",
+        ItemState.Done => !Stale ? "Готово" : ResultEdits != EditState ? "Картинка изменена" : "Настройки изменены",
         ItemState.Error => "Ошибка",
         _ => "Ожидает",
     };
     public string Tip => Error is not null ? $"{FilePath}\n{Error}"
-        : State == ItemState.Done && Stale ? $"{FilePath}\nГотово с прежними настройками. «Старт» обработает заново, готовый файл останется\nДвойной щелчок откроет готовый результат"
+        : State == ItemState.Done && Stale ? $"{FilePath}\nГотово, но с тех пор были изменения. «Экспорт» обработает заново, готовый файл останется\nДвойной щелчок откроет готовый результат"
         : State == ItemState.Done ? $"{FilePath}\nДвойной щелчок откроет результат" : FilePath;
 
     public (int W, int H) Output(string size) => Width == 0 ? (0, 0) : OutputSize.Of(Width, Height, size);
@@ -69,7 +83,6 @@ public class QueueItem(int id, string path, string sub, int width, int height) :
 
     public void SetStale(bool value)
     {
-        if (Stale == value) return;
         Stale = value;
         Notify(nameof(Glyph), nameof(StateText), nameof(Tip));
     }

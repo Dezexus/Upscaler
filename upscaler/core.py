@@ -32,6 +32,7 @@ KNOWN_MODELS = {
     "4x_IllustrationJaNai_V3detail_HAT_L_28k_bf16.safetensors": "Иллюстрация",
     "4xRealWebPhoto_v4_dat2.safetensors": "Фото",
 }
+ERASE_MODEL = "lama.safetensors"  # не увеличивает, а удаляет объекты, см. erase.py
 
 EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif", ".avif"}
 FORMATS = {"png": "PNG", "jpg": "JPEG", "webp": "WEBP"}
@@ -43,6 +44,7 @@ MAX_SIDE = {"jpg": 65500, "webp": 16383}
 # Размер результата задаётся строкой: "1x", "2x", "4x", имя из этого списка или "5000px" (длинная сторона).
 # Картинка вписывается в размер с сохранением пропорций. Больше MAX_SCALE раз не увеличивается.
 MAX_SCALE = 4
+AS_IS = "edit"  # вместо размера: сохранить без нейросети, только с правками и в нужном формате
 PRESETS = {  # название, длинная сторона, короткая (None - любая), DPI
     "2K": ("2K — 2560 px", 2560, None, None),
     "4K": ("4K — 3840 px", 3840, None, None),
@@ -107,7 +109,7 @@ def model_scale(name):
 def list_models():
     """Модели из папки models: сначала известные, потом свои."""
     order = list(KNOWN_MODELS)
-    files = [f.name for f in MODELS_DIR.glob("*") if f.suffix.lower() in MODEL_SUFFIXES]
+    files = [f.name for f in MODELS_DIR.glob("*") if f.suffix.lower() in MODEL_SUFFIXES and f.name != ERASE_MODEL]
     files.sort(key=lambda n: (order.index(n) if n in order else len(order), n.lower()))
     result = []
     for name in files:
@@ -195,6 +197,8 @@ def read_size(path):
 
 def output_factor(w, h, size):
     """Во сколько раз изменится картинка. Окно считает так же: OutputSize.cs."""
+    if size == AS_IS:
+        return 1
     if size in ("1x", "2x", "4x"):
         return int(size[0])
     if size in PRESETS:
@@ -228,7 +232,8 @@ def _to_srgb(im, icc):
     return ImageCms.profileToProfile(im, src, ImageCms.createProfile("sRGB"), outputMode="RGB")
 
 
-def load_image(path, meta="all"):
+def load_image(path, meta="all", edits=()):
+    """edits - правки из erase.py: [{"file", "x", "y"}], накладываются по порядку."""
     with Image.open(path) as im:
         try:
             im.load()
@@ -257,7 +262,25 @@ def load_image(path, meta="all"):
             alpha = None
         else:
             im = _fill_transparent(im, alpha)
-    return Picture(np.asarray(im.convert("RGB")), alpha, gray, icc, exif)
+    pic = Picture(np.asarray(im.convert("RGB")), alpha, gray, icc, exif)
+    _apply_edits(pic, edits)
+    return pic
+
+
+def _apply_edits(pic, edits):
+    if not edits:
+        return
+    pic.rgb = pic.rgb.copy()
+    for e in edits:
+        try:
+            with Image.open(e["file"]) as im:
+                part = np.asarray(im.convert("RGBA"))
+        except OSError as error:
+            raise UpscaleError("Удаление объектов не сохранилось: отмените его и закрасьте объекты заново") from error
+        place = np.s_[e["y"]:e["y"] + part.shape[0], e["x"]:e["x"] + part.shape[1]]
+        pic.rgb[place] = part[..., :3]
+        if pic.alpha is not None:
+            pic.alpha[place] = part[..., 3]
 
 
 # Что переносится в результат. Остальное описывает сам исходный файл (поворот, размеры,
@@ -426,7 +449,7 @@ class Upscaler:
             raise UpscaleError("Модель вернула испорченный результат")
         return y
 
-    def _limit_vram(self):
+    def limit_vram(self):
         """Windows при нехватке видеопамяти молча уходит в медленную общую память.
         Ограничиваем PyTorch свободной видеопамятью, чтобы получить ошибку и уменьшить фрагмент."""
         import torch
@@ -444,7 +467,7 @@ class Upscaler:
         if not enlarge and scale > 1:
             run, scale = lambda tile: _shrink(self.run_tile(tile), tile.shape), 1
         if self.device == "cuda":
-            self._limit_vram()
+            self.limit_vram()
         while True:
             try:
                 return upscale_array(rgb, run, scale, self.tile, cancel, progress)
@@ -456,7 +479,7 @@ class Upscaler:
             log.warning("не хватило видеопамяти, фрагмент уменьшен до %d", self.tile)
             gc.collect()
             if self.device == "cuda":
-                self._limit_vram()
+                self.limit_vram()
 
 
 def _shrink(tile, shape):
@@ -527,6 +550,16 @@ def upscale_array(rgb, run_tile, scale, tile=TILE, cancel=None, progress=None):
     return out
 
 
+def plain_picture(pic):
+    """Picture -> PIL-картинка без обработки, пиксели те же."""
+    im = Image.fromarray(pic.rgb)
+    if pic.gray:
+        im = im.convert("L")
+    if pic.alpha is not None:
+        im.putalpha(Image.fromarray(pic.alpha))
+    return im
+
+
 def upscale_picture(pic, upscaler, factor, cancel=None, progress=None):
     """Picture -> готовая PIL-картинка, увеличенная в factor раз (L, LA, RGB или RGBA)."""
     if upscaler.scale < factor:
@@ -594,26 +627,35 @@ def save_image(im, icc, folder, stem, fmt, dpi=None, exif=None, quality=QUALITY)
 
 def name_suffix(template, size, model):
     """Окончание имени файла: без знаков, которые Windows в именах не допускает."""
-    text = template.replace("{size}", size).replace("{model}", KNOWN_MODELS.get(model, Path(model).stem))
+    title = "" if size == AS_IS else KNOWN_MODELS.get(model, Path(model).stem)
+    text = template.replace("{size}", size).replace("{model}", title)
+    if size == AS_IS:  # без названия модели в конце остался бы разделитель
+        text = text.rstrip("_- ")
     return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", text)
 
 
 def process_file(path, upscaler, model, size, fmt, out_dir=None, cancel=None, progress=None, sub="",
-                 quality=QUALITY, meta="all", suffix=SUFFIX, strength=100):
+                 quality=QUALITY, meta="all", suffix=SUFFIX, strength=100, edits=()):
     """Один файл от начала до конца. Возвращает путь к результату.
     sub - подпапка внутри out_dir, создаётся при необходимости.
-    meta - какие данные о съёмке перенести, strength - сила обработки в процентах."""
+    meta - какие данные о съёмке перенести, strength - сила обработки в процентах,
+    edits - удалённые объекты."""
     path = Path(path)
     plan_output(path, size, fmt)
     folder = Path(out_dir) if out_dir else path.parent
     if not folder.is_dir():
         raise UpscaleError(f"Папка для сохранения не найдена: {folder}")
-    pic = load_image(path, meta)
-    upscaler.load(model)
-    upscaler.strength = strength / 100
+    pic = load_image(path, meta, edits)
     h, w = pic.rgb.shape[:2]
     factor = output_factor(w, h, size)
-    im = upscale_picture(pic, upscaler, factor, cancel, progress)
+    if size == AS_IS:
+        im = plain_picture(pic)
+        if progress:
+            progress(1, 1)
+    else:
+        upscaler.load(model)
+        upscaler.strength = strength / 100
+        im = upscale_picture(pic, upscaler, factor, cancel, progress)
     if cancel is not None and cancel.is_set():
         raise Cancelled
     # до точного размера могло не хватить предела в 4x, тогда имя говорит правду
@@ -635,10 +677,10 @@ def decode_for_view(path, side, target):
     im.save(target, "PNG", compress_level=1, **({"icc_profile": pic.icc} if pic.icc else {}))
 
 
-def process_preview(path, upscaler, model, size, region, target, cancel=None, progress=None):
+def process_preview(path, upscaler, model, size, region, target, cancel=None, progress=None, edits=()):
     """Превью: увеличивает кусок (x, y, ширина, высота) и пишет PNG в target.
     Вокруг берётся запас, чтобы края превью выглядели как в полном результате."""
-    pic = load_image(path)
+    pic = load_image(path, edits=edits)
     upscaler.load(model)
     upscaler.strength = 1  # силу окно показывает само, без нового расчёта
     h, w = pic.rgb.shape[:2]

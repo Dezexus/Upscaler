@@ -12,7 +12,7 @@ def main():
     p.add_argument("--model", help="имя файла модели или его часть (по умолчанию «Иллюстрация»)")
     p.add_argument("--list-models", action="store_true", help="показать модели и выйти")
     p.add_argument("--size", default="4x",
-                   help=f"1x (улучшить без увеличения), 2x, 4x, {', '.join(core.PRESETS)} или длинная сторона, например 5000px")
+                   help=f"{core.AS_IS} (сохранить без нейросети), 1x (улучшить без увеличения), 2x, 4x, {', '.join(core.PRESETS)} или длинная сторона, например 5000px")
     p.add_argument("--format", choices=list(core.FORMATS), default="png")
     p.add_argument("--quality", type=int, default=core.QUALITY, help="качество JPG и WEBP, от 1 до 100 (по умолчанию %(default)s)")
     p.add_argument("--no-gps", dest="meta", action="store_const", const="no_gps", default="all", help="не переносить место съёмки")
@@ -51,7 +51,7 @@ def main():
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")
     core.setup_logging()
-    if args.device == "cuda":
+    if args.device == "cuda" and args.size != core.AS_IS:
         import torch
         if not torch.cuda.is_available():
             sys.exit("Видеокарта недоступна. Медленный режим на процессоре: --device cpu")

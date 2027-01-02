@@ -5,31 +5,7 @@
                Style="{StaticResource DefaultContentDialogStyle}">
     <ScrollViewer>
         <StackPanel Width="420" Spacing="4" Padding="0,0,16,0">
-            <ComboBox x:Name="NamingBox" Header="Имя файла" HorizontalAlignment="Stretch" SelectionChanged="OnNamingChanged">
-                <x:String>С размером</x:String>
-                <x:String>С размером и моделью</x:String>
-                <x:String>Своё окончание</x:String>
-            </ComboBox>
-            <TextBox x:Name="SuffixBox" MaxLength="40" TextChanged="OnSuffixChanged" AutomationProperties.Name="Своё окончание имени"/>
-            <TextBlock x:Name="NameExample" TextTrimming="CharacterEllipsis" Style="{StaticResource Caption}"/>
-
-            <Grid ColumnDefinitions="*,Auto" Margin="0,14,0,0">
-                <TextBlock Text="Качество JPG и WEBP"/>
-                <TextBlock x:Name="QualityText" Grid.Column="1"/>
-            </Grid>
-            <Slider x:Name="QualitySlider" Minimum="60" Maximum="100" StepFrequency="1" ValueChanged="OnQualityChanged"
-                    AutomationProperties.Name="Качество JPG и WEBP"/>
-            <TextBlock Text="Чем меньше, тем легче файл, но заметнее следы сжатия. Обычно хватает 95. На PNG не влияет"
-                       TextWrapping="Wrap" Style="{StaticResource Caption}"/>
-
-            <ComboBox x:Name="MetaBox" Header="Данные о съёмке" Margin="0,14,0,0" HorizontalAlignment="Stretch" SelectionChanged="OnMetaChanged">
-                <x:String>Сохранять всё</x:String>
-                <x:String>Убирать место съёмки</x:String>
-                <x:String>Убирать всё: место, камеру, дату, автора</x:String>
-            </ComboBox>
-            <TextBlock Text="Пригодится, если будете публиковать фото. Исходный файл не изменится" TextWrapping="Wrap" Style="{StaticResource Caption}"/>
-
-            <ComboBox x:Name="DoneBox" Header="Когда всё готово" Margin="0,14,0,0" HorizontalAlignment="Stretch" SelectionChanged="OnDoneChanged">
+            <ComboBox x:Name="DoneBox" Header="Когда всё готово" HorizontalAlignment="Stretch" SelectionChanged="OnDoneChanged">
                 <x:String>Ничего не делать</x:String>
                 <x:String>Открыть папку</x:String>
                 <x:String>Выключить компьютер (один раз)</x:String>

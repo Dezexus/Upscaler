@@ -6,7 +6,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-from . import core
+from . import core, erase
 
 _lock = threading.Lock()
 _out = None
@@ -43,6 +43,34 @@ def decode(cmd):
     send("decoded", key=cmd["key"], error=error)
 
 
+_picture = (None, None)  # последняя картинка: допуск меняют ползунком, и читать её каждый раз долго
+
+
+def cached_picture(cmd):
+    global _picture
+    key = cmd["path"], os.stat(cmd["path"]).st_mtime_ns, tuple(e["file"] for e in cmd["edits"])
+    if _picture[0] != key:
+        _picture = None, None  # сначала освободить память
+        _picture = key, core.load_image(cmd["path"], "none", cmd["edits"])
+    return _picture[1]
+
+
+def show_area(cmd):
+    try:
+        x, y, w, h, found = erase.preview_area(cached_picture(cmd), cmd["target"], **cmd["area"])
+        send("area", key=cmd["key"], x=x, y=y, width=w, height=h, found=found, error=None)
+    except Exception as e:
+        core.log.exception("область не выделена: %s", cmd["path"])
+        send("area", key=cmd["key"], x=0, y=0, width=0, height=0, found=False, error=core.explain_error(e))
+
+
+def pick(cmd):
+    try:
+        send("picked", color=erase.pick_color(cached_picture(cmd), *cmd["point"]))
+    except Exception:
+        core.log.exception("цвет не взят: %s", cmd["path"])
+
+
 def send_models(added=None):
     send("models", items=core.list_models(), added=added,
          presets=[{"key": k, "title": t, "long": long, "short": short} for k, (t, long, short, _) in core.PRESETS.items()])
@@ -66,7 +94,8 @@ def run_queue(cmd, upscaler, cancel):
             result = core.process_file(
                 item["path"], upscaler, cmd["model"], cmd["size"], cmd["format"], cmd.get("out"), cancel,
                 lambda done, total: send("progress", id=fid, done=done, total=total), item.get("sub") or "",
-                cmd["quality"] or core.QUALITY, cmd["meta"], cmd["suffix"], cmd["strength"])
+                cmd["quality"] or core.QUALITY, cmd["meta"], cmd["suffix"], cmd["strength"],
+                item.get("edits") or ())
             send("file_done", id=fid, path=str(result))
         except core.Cancelled:
             send("file_cancelled", id=fid)
@@ -81,13 +110,25 @@ def run_preview(cmd, upscaler, cancel):
     try:
         core.process_preview(cmd["path"], upscaler, cmd["model"], cmd["size"],
                              cmd["region"], cmd["target"], cancel,
-                             lambda done, total: send("preview_progress", key=cmd["key"], done=done, total=total))
+                             lambda done, total: send("preview_progress", key=cmd["key"], done=done, total=total),
+                             cmd.get("edits") or ())
         send("preview_done", key=cmd["key"])
     except core.Cancelled:
         send("preview_error", key=cmd["key"], message=None)
     except Exception as e:
         core.log.exception("ошибка превью: %s", cmd["path"])
         send("preview_error", key=cmd["key"], message=core.explain_error(e))
+
+
+def run_erase(cmd, upscaler, eraser):
+    try:
+        if upscaler.device == "cuda":
+            upscaler.limit_vram()
+        x, y, w, h = erase.process_erase(cmd["path"], eraser, cmd["strokes"], cmd["target"], cmd["edits"], cmd["areas"])
+        send("erased", key=cmd["key"], x=x, y=y, width=w, height=h, error=None)
+    except Exception as e:
+        core.log.exception("объект не удалён: %s", cmd["path"])
+        send("erased", key=cmd["key"], x=0, y=0, width=0, height=0, error=core.explain_error(e))
 
 
 def run_warm(cmd, upscaler):
@@ -123,6 +164,10 @@ def main():
                     probe(cmd["paths"])
                 elif cmd["cmd"] == "decode":
                     viewer.submit(decode, cmd)
+                elif cmd["cmd"] == "area":
+                    viewer.submit(show_area, cmd)
+                elif cmd["cmd"] == "pick":
+                    viewer.submit(pick, cmd)
                 else:
                     cancel.clear()
                     commands.put(cmd)
@@ -145,7 +190,7 @@ def main():
         send("fatal", message="Не удалось загрузить PyTorch. Подробности в upscaler.log")
         return
 
-    upscaler = None
+    upscaler = eraser = None
     while True:
         cmd = commands.get()
         if cmd is None:
@@ -160,6 +205,11 @@ def main():
             continue
         if upscaler is None or upscaler.device != cmd["device"]:
             upscaler = core.Upscaler(cmd["device"])
+        if cmd["cmd"] == "erase":
+            if eraser is None or eraser.device != cmd["device"]:
+                eraser = erase.Eraser(cmd["device"])
+            run_erase(cmd, upscaler, eraser)
+            continue
         if cmd["cmd"] == "warm":
             run_warm(cmd, upscaler)
             continue

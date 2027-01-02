@@ -44,6 +44,11 @@ function Invoke-Button($id) {
     if (-not (Test-Enabled $id)) { throw "Кнопка $id недоступна" }
     (Get-Control $id).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
+function Switch-Effect($id) { (Get-Control $id).GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle() }
+function Open-Block($id, $open = $true) {
+    $pattern = (Get-Control $id).GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern)
+    if ($open) { $pattern.Expand() } else { $pattern.Collapse() }
+}
 function Select-Option($id) { (Get-Control $id).GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select() }
 function Select-Item($id, $text) {
     $box = Get-Control $id
@@ -53,6 +58,28 @@ function Select-Item($id, $text) {
     if (-not $item) { throw "В списке $id нет «$text»" }
     $item.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
     Start-Sleep -Milliseconds 300
+}
+
+function Get-Center {  # середина просмотра на экране
+    $button = (Get-Control 'ActualButton').Current.BoundingRectangle
+    $queue = (Get-Control 'QueueTitle').Current.BoundingRectangle
+    [int](($queue.Left + $button.Right) / 2); [int](($button.Bottom + $queue.Top) / 2)
+}
+function Get-Brightness($dx, $dy) {  # точка просмотра относительно середины
+    $x, $y = Get-Center
+    $r = New-Object UpscalerTest.Native+Rect
+    [void][UpscalerTest.Native]::GetWindowRect($app.MainWindowHandle, [ref]$r)
+    Save-Screenshot "$dir\view.png"
+    $shot = [Drawing.Bitmap]::FromFile("$dir\view.png")
+    try { $shot.GetPixel($x + $dx - $r.Left, $y + $dy - $r.Top).G } finally { $shot.Dispose() }  # у выделенного красным G меньше
+}
+function Invoke-Stroke($side = 20) {  # мазок пальцем посередине картинки: настоящий курсор мыши остаётся на месте
+    $x, $y = Get-Center
+    [UpscalerTest.Touch]::Stroke($app.MainWindowHandle, @(($x - $side), $y, ($x + $side), $y))
+}
+function Invoke-Outline($side) {  # обвести квадрат вокруг середины
+    $x, $y = Get-Center
+    [UpscalerTest.Touch]::Stroke($app.MainWindowHandle, @(($x - $side), ($y - $side), ($x + $side), ($y - $side), ($x + $side), ($y + $side), ($x - $side), ($y + $side)))
 }
 
 function Get-Picture($name) {  # размер и есть ли данные о камере
@@ -79,6 +106,48 @@ public struct Rect { public int Left, Top, Right, Bottom; }
 [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rect);
 [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr window, IntPtr hdc, uint flags);
 '@
+Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices; using System.Threading;
+namespace UpscalerTest {
+public static class Touch {
+    [StructLayout(LayoutKind.Sequential)] struct Info {
+        public int Type; public uint Id, Frame; public int Flags; public IntPtr Device, Target;
+        public int X, Y, HimetricX, HimetricY, RawX, RawY, RawHimetricX, RawHimetricY;
+        public uint Time, History; public int Data; public uint Keys; public ulong Counter; public int Change, Padding;
+        public int TouchFlags, TouchMask, L, T, R, B, RL, RT, RR, RB; public uint Orientation, Pressure;
+    }
+    [DllImport("user32.dll", SetLastError = true)] static extern bool InitializeTouchInjection(uint count, uint mode);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool InjectTouchInput(uint count, ref Info info);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int w, int h, uint flags);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+    // false, если активно другое окно: пробел достался бы ему
+    public static bool Space(IntPtr window, bool down) {
+        if (down) { SetForegroundWindow(window); Thread.Sleep(300); if (GetForegroundWindow() != window) return false; }
+        keybd_event(0x20, 0x39, down ? 0u : 2u, UIntPtr.Zero);
+        Thread.Sleep(100);
+        return true;
+    }
+    static void Send(int x, int y, int flags) {
+        var i = new Info { Type = 2, Flags = flags, X = x, Y = y, TouchMask = 7, L = x - 1, T = y - 1, R = x + 1, B = y + 1, Orientation = 90, Pressure = 32000 };
+        if (!InjectTouchInput(1, ref i)) throw new System.ComponentModel.Win32Exception();
+        Thread.Sleep(20);
+    }
+    public static void Stroke(IntPtr window, int[] p) {
+        SetWindowPos(window, (IntPtr)(-1), 0, 0, 0, 0, 0x13);  // поверх всех, чтобы касание не досталось другому окну
+        try {
+            Thread.Sleep(300);
+            if (!InitializeTouchInjection(1, 3)) throw new System.ComponentModel.Win32Exception();
+            Send(p[0], p[1], 0x10006);
+            for (int i = 2; i < p.Length; i += 2)
+                for (int k = 1; k <= 10; k++) Send(p[i - 2] + (p[i] - p[i - 2]) * k / 10, p[i - 1] + (p[i + 1] - p[i - 1]) * k / 10, 0x20006);
+            Send(p[p.Length - 2], p[p.Length - 1], 0x40000);
+        }
+        finally { SetWindowPos(window, (IntPtr)(-2), 0, 0, 0, 0, 0x13); }
+    }
+}}
+'@
 
 Remove-Links
 if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
@@ -93,7 +162,9 @@ import sys
 from PIL import Image
 exif = Image.Exif()
 exif[271] = 'Camera'
-Image.radial_gradient('L').resize((160, 120)).convert('RGB').save(sys.argv[1] + '/photo.jpg', exif=exif)
+im = Image.radial_gradient('L').resize((160, 120)).convert('RGB')
+im.paste('white', (76, 56, 84, 64))  # этот объект потом удаляется
+im.save(sys.argv[1] + '/photo.jpg', exif=exif)
 open(sys.argv[1] + '/broken.jpg', 'wb').write(b'not a picture')
 '@ "$dir\in"
     if ($LASTEXITCODE) { throw 'Не удалось подготовить картинки' }
@@ -103,6 +174,7 @@ open(sys.argv[1] + '/broken.jpg', 'wb').write(b'not a picture')
     Wait-For 'окно открылось' { $app.Refresh(); $app.MainWindowHandle -ne 0 }
     $window = [Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
     Wait-For 'нейросеть запустилась, картинка видна' { Test-Enabled 'PreviewButton' }
+    if ($env:UPSCALER_SHOT) { Save-Screenshot ($env:UPSCALER_SHOT -replace '\.png$', '-start.png') }
     Assert 'без результата переключать вид нельзя' (-not (Test-Enabled 'ModeSide'))
     Assert 'повреждённый файл отмечен ошибкой' (Test-Text 'Ошибка')
 
@@ -122,24 +194,116 @@ open(sys.argv[1] + '/broken.jpg', 'wb').write(b'not a picture')
     Assert 'файл 2x верного размера, камера сохранена' ($picture.Size -eq '320x240' -and $picture.Camera)
 
     Invoke-Button 'SettingsButton'
-    Wait-For 'настройки открылись' { Get-Control 'NamingBox' } 5
-    Select-Item 'NamingBox' 'С размером и моделью'
-    Select-Item 'MetaBox' 'Убирать всё: место, камеру, дату, автора'
+    Wait-For 'настройки открылись' { Get-Control 'ThemeBox' } 5
     Select-Item 'ThemeBox' 'Светлая'
     Invoke-Button 'CloseButton'
-    Wait-For 'готовая картинка ждёт новой обработки' { Test-Text 'Настройки изменены' } 5
-
+    Wait-For 'настройки закрылись' { -not (Get-Control 'ThemeBox') } 5
     Select-Option 'Scale4'
-    Invoke-Button 'StartButton'
+    Wait-For 'готовая картинка ждёт нового экспорта' { Test-Text 'Настройки изменены' } 5
+    Invoke-Button 'ExportOptionsButton'
+    Wait-For 'параметры экспорта открылись' { Get-Control 'NamingBox' } 5
+    Select-Item 'NamingBox' 'С размером и моделью'
+    Select-Item 'MetaBox' 'Убирать всё'
+    Assert 'пример имени верный' (Test-Text 'Пример: фото_4x_Фото.jpg')
+    if ($env:UPSCALER_SHOT) { Save-Screenshot ($env:UPSCALER_SHOT -replace '\.png$', '-export.png') }
+    Invoke-Button 'ExportNowButton'
     Wait-For 'повторная обработка закончена' { Test-Path "$dir\in\photo_4x_Фото.jpg" }
     Wait-For 'окно снова свободно' { Test-Enabled 'PreviewButton' }
     $picture = Get-Picture 'photo_4x_Фото.jpg'
     Assert 'файл 4x верного размера, данных о съёмке нет' ($picture.Size -eq '640x480' -and -not $picture.Camera)
 
+    Open-Block 'EraseExpander'
+    Wait-For 'кисть включена' { Get-Control 'UndoButton' } 5
+    Wait-For 'с кистью блок увеличения свёрнут, но виден' { -not (Get-Control 'StrengthSlider') -and (Get-Control 'UpscaleSwitch') } 5
+    Assert 'отменять пока нечего' (-not (Test-Enabled 'UndoButton'))
+    Invoke-Stroke
+    Wait-For 'мазок виден и ничего не удаляет сам' { Test-Enabled 'ApplyEraseButton' } 5
+    Open-Block 'UpscaleExpander'
+    Start-Sleep -Milliseconds 700
+    Assert 'с мазками кисть не закрывается' (-not (Get-Control 'StrengthSlider') -and (Test-Enabled 'ApplyEraseButton'))
+    Switch-Effect 'EraseSwitch'
+    Start-Sleep -Milliseconds 300
+    Assert 'с мазками удаление не выключается' (Test-Enabled 'ApplyEraseButton')
+    Invoke-Button 'StartButton'
+    Assert 'неудалённые мазки не теряются' (Test-Enabled 'ApplyEraseButton')
+    Invoke-Button 'UndoButton'
+    Wait-For 'мазок отменён' { -not (Test-Enabled 'ApplyEraseButton') -and -not (Test-Enabled 'UndoButton') } 5
+    Invoke-Button 'RedoButton'
+    Wait-For 'мазок возвращён' { Test-Enabled 'ApplyEraseButton' } 5
+    Invoke-Button 'ApplyEraseButton'
+    Wait-For 'объект удалён' { (Test-Enabled 'UndoButton') -and -not (Test-Enabled 'ApplyEraseButton') }
+    Assert 'картинка ждёт новой обработки' (Test-Text 'Картинка изменена')
+    Start-Sleep -Milliseconds 500
+    Assert 'объекта в просмотре нет, остальное на месте' ((Get-Brightness 0 -9) -lt 90 -and (Get-Brightness 0 -100) -gt 110)
+    Invoke-Button 'UndoButton'
+    Wait-For 'удаление отменено, результат снова верен' { (Test-Text 'Готово') -and -not (Test-Enabled 'UndoButton') } 5
+    Start-Sleep -Milliseconds 500
+    Assert 'объект в просмотре вернулся' ((Get-Brightness 0 -9) -gt 200)
+    Select-Option 'AreaTool'
+    Wait-For 'настройки области видны' { Get-Control 'ToleranceSlider' } 5
+    Invoke-Outline 50
+    Wait-For 'область обведена' { Test-Enabled 'ApplyEraseButton' } 5
+    Start-Sleep -Milliseconds 700
+    $mark = Get-Brightness 0 -9
+    Assert 'белый объект в области выделен, фон рядом нет' ($mark -gt 100 -and $mark -lt 200 -and (Get-Brightness 0 -35) -lt 60)
+    if ($env:UPSCALER_SHOT) { Save-Screenshot ($env:UPSCALER_SHOT -replace '\.png$', '-area.png') }
+    Select-Option 'AreaOwn'
+    Select-Option 'AreaBlack'
+    Start-Sleep -Milliseconds 700
+    Assert 'с другим цветом выделение другое' ((Get-Brightness 0 -9) -gt 200)
+    Select-Option 'AreaWhite'
+    Start-Sleep -Milliseconds 700
+    Invoke-Button 'ApplyEraseButton'
+    Wait-For 'выделенное по цвету удалено' { (Test-Enabled 'UndoButton') -and -not (Test-Enabled 'ApplyEraseButton') -and (Get-Brightness 0 -9) -lt 90 }
+    Invoke-Button 'UndoButton'
+    Start-Sleep -Milliseconds 700
+    Select-Option 'BrushTool'
+    Invoke-Button 'RedoButton'
+    Start-Sleep -Milliseconds 500
+    Assert 'удаление возвращено' ((Get-Brightness 0 -9) -lt 90)
+    if ([UpscalerTest.Touch]::Space($app.MainWindowHandle, $true)) {
+        try { Invoke-Stroke 100 } finally { [void][UpscalerTest.Touch]::Space($app.MainWindowHandle, $false) }
+        Start-Sleep -Milliseconds 300
+        Assert 'с пробелом картинка двигается, а не закрашивается' (-not (Test-Enabled 'ApplyEraseButton') -and (Get-Brightness -110 -9) -gt 200)
+        Invoke-Stroke
+        Wait-For 'без пробела кисть снова рисует' { Test-Enabled 'ApplyEraseButton' } 5
+        if ($env:UPSCALER_SHOT) { Save-Screenshot ($env:UPSCALER_SHOT -replace '\.png$', '-paint.png') }
+        Invoke-Button 'UndoButton'
+    }
+    else { Write-Host 'ПРОПУЩЕНО: пробел, окно не удалось сделать активным' -ForegroundColor Yellow }
+    if ($env:UPSCALER_SHOT) { Save-Screenshot $env:UPSCALER_SHOT }
+    Open-Block 'EraseExpander' $false
+    Wait-For 'кисть закрыта, увеличение снова раскрыто' { -not (Get-Control 'UndoButton') -and (Get-Control 'StrengthSlider') } 5
+    Invoke-Button 'StartButton'
+    Wait-For 'картинка без объекта обработана' { Test-Path "$dir\in\photo_4x_Фото_2.jpg" }
+    Wait-For 'окно освободилось' { Test-Enabled 'PreviewButton' }
+    $changed = & $python -I -c @'
+import sys
+from PIL import Image, ImageChops
+a, b = (Image.open(p).convert('L') for p in sys.argv[1:])
+d = ImageChops.difference(a, b)
+print(int(d.crop((280, 200, 360, 280)).getextrema()[1] > 20 and d.crop((0, 0, 640, 60)).getextrema()[1] < 20))
+'@ "$dir\in\photo_4x_Фото.jpg" "$dir\in\photo_4x_Фото_2.jpg"
+    Assert 'в файле изменилась только закрашенная середина' ($changed -eq '1')
+
+    Switch-Effect 'UpscaleSwitch'
+    Wait-For 'увеличение выключено, его настройки скрыты' { -not (Get-Control 'StrengthSlider') } 5
+    if ($env:UPSCALER_SHOT) { Save-Screenshot ($env:UPSCALER_SHOT -replace '\.png$', '-none.png') }
+    Invoke-Button 'StartButton'
+    Wait-For 'сохранено без увеличения' { Test-Path "$dir\in\photo_edit_*.jpg", "$dir\in\photo_edit.jpg" -PathType Leaf | Where-Object { $_ } }
+    Assert 'размер прежний' ((Get-Picture 'photo_edit.jpg').Size -eq '160x120')
+    Wait-For 'окно готово' { Test-Enabled 'UpscaleSwitch' } 10
+    Switch-Effect 'EraseSwitch'
+    Wait-For 'без удаления объектов картинку нужно экспортировать заново' { (Test-Text 'Картинка изменена') -and (Test-Text 'Удалений: 1, выключены') } 5
+    Switch-Effect 'EraseSwitch'
+    Wait-For 'удаление включено обратно и не потерялось' { (Test-Text 'Готово') -and (Test-Text 'Удалений: 1') } 5
+    Switch-Effect 'UpscaleSwitch'
+    Wait-For 'размер 4x запомнился' { Get-Control 'StrengthSlider' } 5
+
     [void]$app.CloseMainWindow()
     Assert 'окно закрылось' $app.WaitForExit(10000)
     $saved = Get-Content "$dir\settings.json" -Raw -Encoding UTF8 | ConvertFrom-Json
-    Assert 'настройки сохранены' ($saved.Size -eq '4x' -and $saved.Theme -eq 'light' -and $saved.Meta -eq 'none' -and $saved.Naming -eq 'model')
+    Assert 'настройки сохранены' ($saved.Size -eq '4x' -and $saved.Upscale -and $saved.Theme -eq 'light' -and $saved.Meta -eq 'none' -and $saved.Naming -eq 'model')
     $log = if (Test-Path "$dir\upscaler.log") { Get-Content "$dir\upscaler.log" -Raw -Encoding UTF8 } else { '' }
     Assert 'в журнале нет сбоев окна' ($log -notmatch ' WINDOW ')
     $passed = $true
@@ -157,5 +321,11 @@ finally {
         if (-not $app.WaitForExit(5000)) { $app.Kill(); [void]$app.WaitForExit(5000) }
     }
     Remove-Links
-    if ($passed) { Remove-Item $dir -Recurse -Force }  # после неудачи папка остаётся для разбора
+    if ($passed) {  # после неудачи папка остаётся для разбора
+        $limit = [Diagnostics.Stopwatch]::StartNew()
+        while (Test-Path $dir) {  # Python завершается чуть позже окна и ещё держит папку
+            try { Remove-Item $dir -Recurse -Force -ErrorAction Stop }
+            catch { if ($limit.Elapsed.TotalSeconds -gt 15) { throw }; Start-Sleep -Milliseconds 300 }
+        }
+    }
 }

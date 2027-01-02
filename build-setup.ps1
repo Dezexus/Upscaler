@@ -7,6 +7,9 @@ $pythonVersion = '3.11.9'
 $uv = (Get-Command uv.exe -ErrorAction SilentlyContinue).Source
 if (-not $uv) { throw 'Нужен uv: winget install astral-sh.uv' }
 
+$eraser = Join-Path $root 'models\lama.safetensors'
+if (-not (Test-Path $eraser)) { throw "Нет модели для удаления объектов: $eraser" }
+
 function Publish($project, $output) {
     dotnet publish (Join-Path $root "src\$project") -c Release -o $output --nologo -v q
     if ($LASTEXITCODE) { throw "$project не собрался" }
